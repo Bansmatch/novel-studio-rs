@@ -74,6 +74,7 @@ pub struct CoreField {
     pub label: String,
     pub value: String,
     pub enabled: bool,
+    pub is_r18: bool,
 }
 
 impl Default for CoreField {
@@ -83,6 +84,7 @@ impl Default for CoreField {
             label: "自訂定調項目".to_string(),
             value: String::new(),
             enabled: true,
+            is_r18: false,
         }
     }
 }
@@ -120,24 +122,28 @@ impl Default for ProjectMeta {
                     label: "一句話核心概念（Logline）".to_string(),
                     value: String::new(),
                     enabled: true,
+                    is_r18: false,
                 },
                 CoreField {
                     id: "core_tone".to_string(),
                     label: "敘事風格與文風定調".to_string(),
                     value: String::new(),
                     enabled: true,
+                    is_r18: false,
                 },
                 CoreField {
                     id: "core_themes".to_string(),
                     label: "核心主題 / 母題".to_string(),
                     value: String::new(),
                     enabled: true,
+                    is_r18: false,
                 },
                 CoreField {
                     id: "core_audience".to_string(),
                     label: "目標讀者與作品調性".to_string(),
                     value: String::new(),
                     enabled: true,
+                    is_r18: false,
                 },
             ],
             current_version: "v0.1".to_string(),
@@ -164,6 +170,7 @@ impl ProjectMeta {
                 label: label.to_string(),
                 value: val.clone(),
                 enabled: true,
+                is_r18: false,
             });
         }
     }
@@ -200,6 +207,7 @@ pub struct Character {
     pub name: String,
     pub role: String,
     pub group: String,
+    pub groups: Vec<String>,
     pub age_appearance: String,
     pub personality: String,
     pub motivation: String,
@@ -211,11 +219,59 @@ pub struct Character {
     pub custom_fields: Vec<CoreField>,
     pub fields: Vec<CoreField>,
     pub fields_initialized: bool,
+    pub initial_traits: Vec<String>,
+    pub trait_extra_note: String,
 }
 
 impl Character {
+    pub fn ensure_groups(&mut self) {
+        if self.groups.is_empty() && !self.group.trim().is_empty() {
+            self.groups = self
+                .group
+                .split(['、', ',', '，'])
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        self.sync_group_legacy();
+    }
+
+    pub fn sync_group_legacy(&mut self) {
+        self.groups.retain(|g| !g.trim().is_empty());
+        self.group = self.groups.join("、");
+    }
+
+    pub fn has_group(&self, target: &str) -> bool {
+        let t = target.trim();
+        if self.groups.iter().any(|g| g.trim() == t) {
+            return true;
+        }
+        self.groups.is_empty() && self.group.trim() == t
+    }
+
+    pub fn is_ungrouped(&self) -> bool {
+        self.groups.iter().all(|g| g.trim().is_empty()) && self.group.trim().is_empty()
+    }
+
+    pub fn groups_display(&self) -> String {
+        let non_empty: Vec<&str> = self
+            .groups
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !non_empty.is_empty() {
+            non_empty.join("、")
+        } else if !self.group.trim().is_empty() {
+            self.group.trim().to_string()
+        } else {
+            "未分組".to_string()
+        }
+    }
+
     /// 相容舊版 JSON：初次載入時將固定欄位與 custom_fields 整合進可自由增刪的 fields
     pub fn ensure_fields(&mut self) {
+        self.ensure_groups();
         if self.fields_initialized {
             return;
         }
@@ -239,8 +295,23 @@ impl Character {
                 label: label.to_string(),
                 value: val.clone(),
                 enabled: true,
+                is_r18: false,
             });
         }
+        self.fields.push(CoreField {
+            id: "cf_job".to_string(),
+            label: "職位 / 身分".to_string(),
+            value: String::new(),
+            enabled: true,
+            is_r18: false,
+        });
+        self.fields.push(CoreField {
+            id: "cf_family".to_string(),
+            label: "家庭背景".to_string(),
+            value: String::new(),
+            enabled: true,
+            is_r18: false,
+        });
         for cf in self.custom_fields.drain(..) {
             self.fields.push(cf);
         }
@@ -254,6 +325,7 @@ impl Default for Character {
             name: "新角色".to_string(),
             role: "配角".to_string(),
             group: String::new(),
+            groups: Vec::new(),
             age_appearance: String::new(),
             personality: String::new(),
             motivation: String::new(),
@@ -265,6 +337,8 @@ impl Default for Character {
             custom_fields: Vec::new(),
             fields: Vec::new(),
             fields_initialized: false,
+            initial_traits: Vec::new(),
+            trait_extra_note: String::new(),
         };
         c.ensure_fields();
         c
@@ -320,6 +394,7 @@ impl Worldbuilding {
                 label: label.to_string(),
                 value: val.clone(),
                 enabled: true,
+                is_r18: false,
             });
         }
     }
@@ -785,6 +860,7 @@ impl NovelProject {
                     name: "林澄".to_string(),
                     role: "主角".to_string(),
                     group: "舊南站".to_string(),
+                    groups: vec!["舊南站".to_string()],
                     age_appearance: "28歲，偏瘦，總是穿著領口磨損的深灰雨衣，右手指節有一道舊燙傷疤。".to_string(),
                     personality: "沉默寡言、觀察力敏銳、對時間異常執著，內心壓抑著強烈的罪惡感。".to_string(),
                     motivation: "弄清三年前那場大雨夜究竟是誰留在月台上，以及自己為何忘記了對方的臉。".to_string(),
@@ -796,12 +872,15 @@ impl NovelProject {
                     custom_fields: Vec::new(),
                     fields: Vec::new(),
                     fields_initialized: false,
+                    initial_traits: vec!["理性克制".to_string(), "雨衣風衣".to_string(), "偏瘦蒼白".to_string(), "有舊傷疤".to_string()],
+                    trait_extra_note: String::new(),
                 },
                 Character {
                     id: "char_2".to_string(),
                     name: "沈微".to_string(),
                     role: "關鍵角色".to_string(),
                     group: "舊南站".to_string(),
+                    groups: vec!["舊南站".to_string()],
                     age_appearance: "26歲，留著及肩黑髮，總是拿著一把透明傘與半袋溫熱的紅豆麵包。".to_string(),
                     personality: "表面溫和從容，實則比任何人都固執，懂得看穿林澄的偽裝。".to_string(),
                     motivation: "在最後一班列車靠站前，讓林澄親口決定要留下記憶還是徹底放下。".to_string(),
@@ -813,12 +892,15 @@ impl NovelProject {
                     custom_fields: Vec::new(),
                     fields: Vec::new(),
                     fields_initialized: false,
+                    initial_traits: vec!["理性克制".to_string(), "雨衣風衣".to_string(), "偏瘦蒼白".to_string(), "有舊傷疤".to_string()],
+                    trait_extra_note: String::new(),
                 },
                 Character {
                     id: "char_3".to_string(),
                     name: "陸川".to_string(),
                     role: "反派".to_string(),
                     group: "霧港鐵道檔案局".to_string(),
+                    groups: vec!["霧港鐵道檔案局".to_string()],
                     age_appearance: "34歲，穿著剪裁俐落的黑色長大衣，戴無框眼鏡，神情冷靜。".to_string(),
                     personality: "極度理性、控制欲強，認為「遺忘才是對生者最大的慈悲」。".to_string(),
                     motivation: "銷毀所有能喚醒林澄記憶的車票存根，阻止三年前事故真相曝光（修正版：動機源於自責而非純粹利益）。".to_string(),
@@ -830,6 +912,8 @@ impl NovelProject {
                     custom_fields: Vec::new(),
                     fields: Vec::new(),
                     fields_initialized: false,
+                    initial_traits: vec!["理性克制".to_string(), "雨衣風衣".to_string(), "偏瘦蒼白".to_string(), "有舊傷疤".to_string()],
+                    trait_extra_note: String::new(),
                 },
             ],
             character_groups: vec!["舊南站".to_string(), "霧港鐵道檔案局".to_string()],

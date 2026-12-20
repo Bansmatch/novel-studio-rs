@@ -1,3 +1,4 @@
+use crate::ai::{call_ai, load_api_config, save_api_config, AiProvider, ApiConfig};
 use crate::export::{build_export_markdown, markdown_to_plain_text, ExportMode, ExportOptions};
 use crate::model::{
     format_date_short, format_datetime, generate_id, now_iso, suggest_next_version,
@@ -6,7 +7,9 @@ use crate::model::{
     NegativeRule, NovelProject, TimelineEvent, TimelineSubEvent, VersionSnapshot,
 };
 use eframe::egui;
+use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::mpsc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavTab {
@@ -20,6 +23,7 @@ pub enum NavTab {
     RelationGraph,
     Writing,
     Versions,
+    AiStudio,
 }
 
 pub struct NovelStudioApp {
@@ -104,6 +108,29 @@ pub struct NovelStudioApp {
 
     // 狀態提示訊息
     status_toast: Option<(String, f64)>,
+
+    // AI 協作寫作（API Key 與上下文選擇）
+    api_config: ApiConfig,
+    show_api_key: bool,
+    show_api_settings_box: bool,
+    ai_inc_core: bool,
+    ai_inc_negative: bool,
+    ai_inc_world: bool,
+    ai_inc_relations: bool,
+    ai_inc_full_outline: bool,
+    ai_inc_timeline: bool,
+    ai_inc_r18: bool,
+    ai_selected_chars: HashSet<String>,
+    ai_selected_locs: HashSet<String>,
+    ai_selected_chapters: HashSet<String>,
+    ai_prompt: String,
+    ai_output: String,
+    ai_error: Option<String>,
+    ai_target_draft_id: Option<String>,
+    ai_running: bool,
+    ai_rx: Option<mpsc::Receiver<Result<String, String>>>,
+    char_ai_running: bool,
+    char_ai_rx: Option<mpsc::Receiver<(String, Result<String, String>)>>,
 }
 
 impl NovelStudioApp {
@@ -118,6 +145,22 @@ impl NovelStudioApp {
             .version_history
             .first()
             .map(|v| v.version_id.clone());
+
+        let api_config = load_api_config();
+        let show_api_settings_box =
+            api_config.api_key.trim().is_empty() && api_config.provider.needs_api_key();
+        let ai_selected_chars: HashSet<String> =
+            project.characters.iter().map(|c| c.id.clone()).collect();
+        let ai_selected_locs: HashSet<String> =
+            project.locations.iter().map(|l| l.id.clone()).collect();
+        let ai_selected_chapters: HashSet<String> = project
+            .outline
+            .chapters
+            .first()
+            .map(|c| c.id.clone())
+            .into_iter()
+            .collect();
+        let ai_target_draft_id = project.draft_chapters.first().map(|d| d.id.clone());
 
         let last_committed_project = project.clone();
         Self {
@@ -189,6 +232,27 @@ impl NovelStudioApp {
             show_new_project_modal: false,
             new_project_name: String::new(),
             status_toast: None,
+            api_config,
+            show_api_key: false,
+            show_api_settings_box,
+            ai_inc_core: true,
+            ai_inc_negative: true,
+            ai_inc_world: true,
+            ai_inc_relations: true,
+            ai_inc_full_outline: true,
+            ai_inc_timeline: true,
+            ai_inc_r18: false,
+            ai_selected_chars,
+            ai_selected_locs,
+            ai_selected_chapters,
+            ai_prompt: "請嚴格遵守以上否定詞與角色性格，根據選取的場地與大綱撰寫這一段劇情（約 1,200 字）。".to_string(),
+            ai_output: String::new(),
+            ai_error: None,
+            ai_target_draft_id,
+            ai_running: false,
+            ai_rx: None,
+            char_ai_running: false,
+            char_ai_rx: None,
         }
     }
 
@@ -376,6 +440,9 @@ impl NovelStudioApp {
                         self.active_file_path = Some(path);
                         self.dirty = false;
                         self.reset_undo_history();
+                        self.ai_selected_chars.clear();
+                        self.ai_selected_locs.clear();
+                        self.ai_selected_chapters.clear();
                         self.toast(ctx, format!("已載入《{title}》（含 {count} 個版本快照）"));
                     }
                     Err(err) => self.toast(ctx, format!("JSON 格式錯誤：{err}")),
@@ -432,6 +499,64 @@ impl NovelStudioApp {
 impl eframe::App for NovelStudioApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.flush_undo_if_needed(ctx, false);
+
+        // 檢查背景角色人設生成是否完成
+        if let Some(rx) = &self.char_ai_rx {
+            if let Ok((cid, result)) = rx.try_recv() {
+                self.char_ai_running = false;
+                self.char_ai_rx = None;
+                match result {
+                    Ok(text) => {
+                        let mut cname_toast = String::new();
+                        if let Some(ch) = self.project.characters.iter_mut().find(|c| c.id == cid) {
+                            ch.ensure_fields();
+                            cname_toast = ch.name.clone();
+                            if let Some(f) = ch.fields.iter_mut().find(|f| f.label == "人物設計大綱") {
+                                f.value = text.trim().to_string();
+                            } else {
+                                ch.fields.insert(
+                                    0,
+                                    CoreField {
+                                        id: generate_id("cfield"),
+                                        label: "人物設計大綱".to_string(),
+                                        value: text.trim().to_string(),
+                                        enabled: true,
+                                        is_r18: false,
+                                    },
+                                );
+                            }
+                            self.mark_dirty();
+                        }
+                        self.toast(ctx, format!("◆ 已為「{cname_toast}」生成人設外觀！"));
+                    }
+                    Err(err) => {
+                        self.toast(ctx, format!("AI 生成人設外觀失敗：{err}"));
+                    }
+                }
+            } else {
+                ctx.request_repaint();
+            }
+        }
+
+        // 檢查背景 AI 呼叫是否完成
+        if let Some(rx) = &self.ai_rx {
+            if let Ok(result) = rx.try_recv() {
+                self.ai_running = false;
+                self.ai_rx = None;
+                match result {
+                    Ok(text) => {
+                        self.ai_output = text;
+                        self.ai_error = None;
+                        self.toast(ctx, "◆ AI 已完成撰寫！");
+                    }
+                    Err(err) => {
+                        self.ai_error = Some(err);
+                    }
+                }
+            } else {
+                ctx.request_repaint();
+            }
+        }
 
         // 全域快捷鍵（非文字輸入框焦點時支援 Cmd+Z / Cmd+Shift+Z）
         if !ctx.wants_keyboard_input() {
@@ -642,6 +767,7 @@ impl eframe::App for NovelStudioApp {
                         NavTab::Versions,
                         format!("10. 🕒 版本與提示詞 ({})", self.project.version_history.len()),
                     ),
+                    (NavTab::AiStudio, "11. ◆ AI 協作寫作".to_string()),
                 ];
 
                 for (tab, label) in nav_items {
@@ -691,7 +817,7 @@ impl eframe::App for NovelStudioApp {
                     match self.active_tab {
                         NavTab::Core => self.render_core_tab(ui),
                         NavTab::Negative => self.render_negative_tab(ui),
-                        NavTab::Characters => self.render_characters_tab(ui),
+                        NavTab::Characters => self.render_characters_tab(ctx, ui),
                         NavTab::Worldbuilding => self.render_worldbuilding_tab(ui),
                         NavTab::Locations => self.render_locations_tab(ctx, ui),
                         NavTab::Outline => self.render_outline_tab(ctx, ui),
@@ -699,6 +825,7 @@ impl eframe::App for NovelStudioApp {
                         NavTab::RelationGraph => {}
                         NavTab::Writing => self.render_writing_tab(ctx, ui),
                         NavTab::Versions => self.render_versions_tab(ctx, ui),
+                        NavTab::AiStudio => self.render_ai_studio_tab(ctx, ui),
                     }
                     ui.add_space(24.0);
                 });
@@ -975,6 +1102,7 @@ impl NovelStudioApp {
                         label: preset_label.to_string(),
                         value: String::new(),
                         enabled: true,
+                        is_r18: false,
                     });
                     let _ = hint;
                     changed = true;
@@ -1117,15 +1245,18 @@ impl NovelStudioApp {
     }
 
     // --- 模組 3：角色庫 ---
-    fn render_characters_tab(&mut self, ui: &mut egui::Ui) {
+    fn render_characters_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let mut changed = false;
 
         // 收集所有群組名稱（專案自訂群組 + 角色身上現有的群組）
         let mut all_groups = self.project.character_groups.clone();
-        for c in &self.project.characters {
-            let g = c.group.trim();
-            if !g.is_empty() && !all_groups.iter().any(|x| x == g) {
-                all_groups.push(g.to_string());
+        for c in &mut self.project.characters {
+            c.ensure_groups();
+            for g in &c.groups {
+                let g = g.trim();
+                if !g.is_empty() && !all_groups.iter().any(|x| x == g) {
+                    all_groups.push(g.to_string());
+                }
             }
         }
 
@@ -1135,7 +1266,8 @@ impl NovelStudioApp {
                 if ui.button("＋ 新增角色").clicked() {
                     let mut new_char = Character::default();
                     if self.char_group_filter != "全部" && self.char_group_filter != "未分組" {
-                        new_char.group = self.char_group_filter.clone();
+                        new_char.groups = vec![self.char_group_filter.clone()];
+                        new_char.sync_group_legacy();
                     }
                     self.selected_char_id = Some(new_char.id.clone());
                     self.project.characters.push(new_char);
@@ -1162,7 +1294,7 @@ impl NovelStudioApp {
                     .project
                     .characters
                     .iter()
-                    .filter(|c| c.group.trim().is_empty())
+                    .filter(|c| c.is_ungrouped())
                     .count();
                 if ui
                     .selectable_label(
@@ -1180,7 +1312,7 @@ impl NovelStudioApp {
                         .project
                         .characters
                         .iter()
-                        .filter(|c| c.group.trim() == g)
+                        .filter(|c| c.has_group(g))
                         .count();
                     if ui
                         .selectable_label(self.char_group_filter == *g, format!("{g} ({cnt})"))
@@ -1240,8 +1372,21 @@ impl NovelStudioApp {
                         let new_name = self.rename_char_group_input.trim().to_string();
                         if !new_name.is_empty() && new_name != old_name {
                             for c in &mut self.project.characters {
-                                if c.group.trim() == old_name {
-                                    c.group = new_name.clone();
+                                if c.has_group(&old_name) {
+                                    for grp in &mut c.groups {
+                                        if grp.trim() == old_name {
+                                            *grp = new_name.clone();
+                                        }
+                                    }
+                                    // 去重
+                                    let mut dedup = Vec::new();
+                                    for grp in c.groups.drain(..) {
+                                        if !dedup.contains(&grp) {
+                                            dedup.push(grp);
+                                        }
+                                    }
+                                    c.groups = dedup;
+                                    c.sync_group_legacy();
                                 }
                             }
                             for gn in &mut self.project.character_graph.group_nodes {
@@ -1286,8 +1431,8 @@ impl NovelStudioApp {
             .iter()
             .filter(|c| match self.char_group_filter.as_str() {
                 "全部" => true,
-                "未分組" => c.group.trim().is_empty(),
-                g => c.group.trim() == g,
+                "未分組" => c.is_ungrouped(),
+                g => c.has_group(g),
             })
             .map(|c| c.id.clone())
             .collect();
@@ -1334,6 +1479,14 @@ impl NovelStudioApp {
 
         // 3. 顯示當前選中角色的編輯卡
         let mut delete_id: Option<String> = None;
+        let mut copy_char_msg: Option<(String, String)> = None;
+        let mut ai_gen_char_req: Option<(String, String)> = None;
+        let project_tone_ctx = format!(
+            "作品：{}\n題材：{}\n敘事視角：{}",
+            self.project.meta.project_name,
+            self.project.meta.genre,
+            self.project.meta.pov
+        );
         if let Some(sel_id) = self.selected_char_id.clone() {
             if let Some(ch) = self
                 .project
@@ -1358,27 +1511,29 @@ impl NovelStudioApp {
                                 }
                             });
 
-                        ui.label("群組：");
-                        let group_disp = if ch.group.trim().is_empty() {
-                            "未分組".to_string()
-                        } else {
-                            ch.group.clone()
-                        };
+                        ui.label("群組（可複選）：");
+                        let group_disp = ch.groups_display();
                         egui::ComboBox::from_id_salt(format!("char_grp_{}", ch.id))
                             .selected_text(group_disp)
-                            .width(120.0)
+                            .width(160.0)
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                             .show_ui(ui, |ui| {
-                                if ui
-                                    .selectable_label(ch.group.trim().is_empty(), "未分組")
-                                    .clicked()
-                                {
-                                    ch.group.clear();
-                                    changed = true;
-                                }
-                                for g in &all_groups {
-                                    if ui.selectable_label(ch.group.trim() == g, g).clicked() {
-                                        ch.group = g.clone();
-                                        changed = true;
+                                if all_groups.is_empty() {
+                                    ui.weak("請先在上方建立群組");
+                                } else {
+                                    for g in &all_groups {
+                                        let mut has_it = ch.has_group(g);
+                                        if ui.checkbox(&mut has_it, g).changed() {
+                                            if has_it {
+                                                if !ch.groups.iter().any(|x| x.trim() == g) {
+                                                    ch.groups.push(g.clone());
+                                                }
+                                            } else {
+                                                ch.groups.retain(|x| x.trim() != g);
+                                            }
+                                            ch.sync_group_legacy();
+                                            changed = true;
+                                        }
                                     }
                                 }
                             });
@@ -1393,6 +1548,240 @@ impl NovelStudioApp {
                     ch.ensure_fields();
                     ui.add_space(6.0);
 
+                    // 角色初始設定勾選器 ＋ 直接生成人設外觀
+                    egui::CollapsingHeader::new(
+                        egui::RichText::new(format!(
+                            "✦ 角色初始設定勾選 ＆ 一鍵生成人設外觀（已勾選 {} 項）",
+                            ch.initial_traits.len()
+                        ))
+                        .strong()
+                        .color(egui::Color32::from_rgb(226, 168, 86)),
+                    )
+                    .id_salt(format!("char_init_traits_{}", ch.id))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        let trait_groups: [(&str, &[&str]); 4] = [
+                            (
+                                "氣質／性格",
+                                &[
+                                    "溫柔腹黑",
+                                    "高冷寡言",
+                                    "陽光開朗",
+                                    "病嬌執著",
+                                    "理性克制",
+                                    "厭世慵懶",
+                                    "傲嬌嘴硬",
+                                    "敏銳多疑",
+                                    "病弱易碎",
+                                    "天然呆",
+                                ],
+                            ),
+                            (
+                                "身材／體型",
+                                &[
+                                    "高挑修長",
+                                    "偏瘦蒼白",
+                                    "纖細單薄",
+                                    "嬌小靈巧",
+                                    "勻稱精實",
+                                    "寬肩窄腰",
+                                    "曲線窈窕",
+                                    "微胖可愛",
+                                    "健壯挺拔",
+                                ],
+                            ),
+                            (
+                                "髮型／五官",
+                                &[
+                                    "黑長直髮",
+                                    "短髮俐落",
+                                    "微捲長髮",
+                                    "銀白髮色",
+                                    "單馬尾",
+                                    "雙馬尾",
+                                    "戴無框眼鏡",
+                                    "眼角淚痣",
+                                    "眼神銳利",
+                                    "溫柔下垂眼",
+                                ],
+                            ),
+                            (
+                                "服裝／特徵",
+                                &[
+                                    "校園制服",
+                                    "深色長大衣",
+                                    "俐落西裝",
+                                    "寬鬆居家",
+                                    "復古文青",
+                                    "雨衣風衣",
+                                    "華麗禮服",
+                                    "運動休閒",
+                                    "有舊傷疤",
+                                    "氣場壓迫",
+                                ],
+                            ),
+                        ];
+
+                        for (cat_name, items) in trait_groups {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.weak(format!("{cat_name}："));
+                                for &t in items {
+                                    let mut checked = ch.initial_traits.iter().any(|x| x == t);
+                                    if ui.checkbox(&mut checked, t).changed() {
+                                        if checked {
+                                            if !ch.initial_traits.iter().any(|x| x == t) {
+                                                ch.initial_traits.push(t.to_string());
+                                            }
+                                        } else {
+                                            ch.initial_traits.retain(|x| x != t);
+                                        }
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        }
+
+                        ui.horizontal(|ui| {
+                            ui.weak("補充關鍵字：");
+                            changed |= ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut ch.trait_extra_note)
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text("例：左眼淚痣、總是拿著舊懷錶、17歲高二生..."),
+                                )
+                                .changed();
+                        });
+
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .button("✦ 依勾選即時生成人設外觀")
+                                .on_hover_text("不需連網，立即依勾選項目與現有內容組裝並填入「年齡與外觀」與「性格特質」")
+                                .clicked()
+                            {
+                                let mut app_parts: Vec<String> = Vec::new();
+                                let mut pers_parts: Vec<String> = Vec::new();
+                                let pers_set = [
+                                    "溫柔腹黑",
+                                    "高冷寡言",
+                                    "陽光開朗",
+                                    "病嬌執著",
+                                    "理性克制",
+                                    "厭世慵懶",
+                                    "傲嬌嘴硬",
+                                    "敏銳多疑",
+                                    "病弱易碎",
+                                    "天然呆",
+                                ];
+                                for t in &ch.initial_traits {
+                                    if pers_set.contains(&t.as_str()) {
+                                        pers_parts.push(t.clone());
+                                    } else {
+                                        app_parts.push(t.clone());
+                                    }
+                                }
+                                if !ch.trait_extra_note.trim().is_empty() {
+                                    app_parts.push(ch.trait_extra_note.trim().to_string());
+                                }
+
+                                let existing_motiv = ch
+                                    .fields
+                                    .iter()
+                                    .find(|f| f.label.contains("動機") && !f.value.trim().is_empty())
+                                    .map(|f| f.value.trim().to_string());
+
+                                let mut appearance_text = if app_parts.is_empty() {
+                                    "外型輪廓鮮明，舉止與神態貼合自身氣場。".to_string()
+                                } else {
+                                    format!(
+                                        "外型特徵為{}，整體給人{}的視覺印象。",
+                                        app_parts.join("、"),
+                                        if pers_parts.is_empty() {
+                                            "耐人尋味".to_string()
+                                        } else {
+                                            pers_parts.join("而")
+                                        }
+                                    )
+                                };
+                                if let Some(motiv) = &existing_motiv {
+                                    appearance_text.push_str(&format!(
+                                        "眼神與神態間隱約流露出「{motiv}」的執念。"
+                                    ));
+                                }
+
+                                let mut design_lines: Vec<String> = Vec::new();
+                                design_lines.push(appearance_text);
+                                if !pers_parts.is_empty() {
+                                    design_lines.push(format!(
+                                        "性格氣質偏向{}；在互動與壓力下會展現出與外在形象相呼應的張力。",
+                                        pers_parts.join("、")
+                                    ));
+                                }
+                                let design_text = design_lines.join("\n");
+
+                                if let Some(f) =
+                                    ch.fields.iter_mut().find(|f| f.label == "人物設計大綱")
+                                {
+                                    f.value = design_text;
+                                } else {
+                                    ch.fields.insert(
+                                        0,
+                                        CoreField {
+                                            id: generate_id("cfield"),
+                                            label: "人物設計大綱".to_string(),
+                                            value: design_text,
+                                            enabled: true,
+                                            is_r18: false,
+                                        },
+                                    );
+                                }
+                                changed = true;
+                            }
+
+                            let ai_btn_lbl = if self.char_ai_running {
+                                "◆ AI 生成人設外觀中..."
+                            } else {
+                                "◆ 呼叫 AI 生成細膩人設外觀"
+                            };
+                            if ui
+                                .add_enabled(!self.char_ai_running, egui::Button::new(ai_btn_lbl))
+                                .on_hover_text("使用目前設定的 API / 本機 locmodel 生成細膩的人設外觀描寫")
+                                .clicked()
+                            {
+                                let mut info_lines = Vec::new();
+                                info_lines.push(project_tone_ctx.clone());
+                                info_lines.push(format!("角色姓名：{}", ch.name));
+                                info_lines.push(format!("角色定位：{}", ch.role));
+                                if !ch.is_ungrouped() {
+                                    info_lines.push(format!("所屬團體：{}", ch.groups_display()));
+                                }
+                                if !ch.initial_traits.is_empty() {
+                                    info_lines.push(format!(
+                                        "勾選初始設定：{}",
+                                        ch.initial_traits.join("、")
+                                    ));
+                                }
+                                if !ch.trait_extra_note.trim().is_empty() {
+                                    info_lines.push(format!(
+                                        "補充外觀／關鍵字：{}",
+                                        ch.trait_extra_note.trim()
+                                    ));
+                                }
+                                for f in &ch.fields {
+                                    if f.enabled && !f.value.trim().is_empty() {
+                                        info_lines.push(format!("{}：{}", f.label, f.value.trim()));
+                                    }
+                                }
+                                let prompt = format!(
+                                    "請根據以下角色資料與勾選的初始設定，為這位角色撰寫一段具體、有畫面感且符合小說基調的「人設與外觀描寫」（約 120～200 字，包含年齡感、體態、髮型五官、服裝細節與給人的第一印象氣場，直接輸出描寫段落即可）：\n\n{}",
+                                    info_lines.join("\n")
+                                );
+                                ai_gen_char_req = Some((ch.id.clone(), prompt));
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+
                     let mut del_cfield: Option<String> = None;
                     let mut up_cfield: Option<usize> = None;
                     let mut down_cfield: Option<usize> = None;
@@ -1402,6 +1791,7 @@ impl NovelStudioApp {
                         egui::Frame::group(ui.style()).show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 changed |= ui.checkbox(&mut cf.enabled, "匯出").changed();
+                                changed |= ui.checkbox(&mut cf.is_r18, "🔞 R18").changed();
                                 changed |= ui
                                     .add(
                                         egui::TextEdit::singleline(&mut cf.label)
@@ -1466,10 +1856,13 @@ impl NovelStudioApp {
                                 label: "深層性格側面".to_string(),
                                 value: String::new(),
                                 enabled: true,
+                                is_r18: false,
                             });
                             changed = true;
                         }
                         for preset in [
+                            "職位 / 身分",
+                            "家庭背景",
                             "表裡反差性格",
                             "壓力下反應",
                             "童年陰影 / 轉折",
@@ -1481,13 +1874,64 @@ impl NovelStudioApp {
                                     label: preset.to_string(),
                                     value: String::new(),
                                     enabled: true,
+                                    is_r18: false,
                                 });
                                 changed = true;
                             }
                         }
                     });
+
+                    // 角色已輸入詳情即時文字輸出空間（放在最下面）
+                    ui.add_space(10.0);
+                    ui.separator();
+                    let mut out_lines: Vec<String> = Vec::new();
+                    let cname = if ch.name.trim().is_empty() {
+                        "未命名角色"
+                    } else {
+                        ch.name.trim()
+                    };
+                    for f in &ch.fields {
+                        if f.enabled && !f.value.trim().is_empty() {
+                            let lbl = if f.label.trim().is_empty() {
+                                "設定"
+                            } else {
+                                f.label.trim()
+                            };
+                            out_lines.push(format!("- {lbl}：{}", f.value.trim()));
+                        }
+                    }
+                    let mut char_output = out_lines.join("\n");
+
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("▤ 角色詳情文字輸出（即時彙整）").strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("⎘ 一鍵複製此角色詳情").clicked() {
+                                copy_char_msg = Some((cname.to_string(), char_output.clone()));
+                            }
+                        });
+                    });
+                    ui.add(
+                        egui::TextEdit::multiline(&mut char_output)
+                            .desired_rows(6)
+                            .desired_width(f32::INFINITY),
+                    );
                 });
             }
+        }
+
+        if let Some((cname, txt)) = copy_char_msg {
+            ctx.copy_text(txt);
+            self.toast(ctx, format!("已複製「{cname}」角色詳情"));
+        }
+        if let Some((cid, prompt_str)) = ai_gen_char_req {
+            let cfg = self.api_config.clone();
+            let (tx, rx) = mpsc::channel();
+            self.char_ai_rx = Some(rx);
+            self.char_ai_running = true;
+            std::thread::spawn(move || {
+                let res = call_ai(&cfg, "", &prompt_str);
+                let _ = tx.send((cid, res));
+            });
         }
 
         if let Some(id) = delete_id {
@@ -1511,6 +1955,7 @@ impl NovelStudioApp {
                         label: "自訂世界觀項目".to_string(),
                         value: String::new(),
                         enabled: true,
+                        is_r18: false,
                     });
                     self.mark_dirty();
                 }
@@ -1532,6 +1977,7 @@ impl NovelStudioApp {
                         label: preset_label.to_string(),
                         value: String::new(),
                         enabled: true,
+                        is_r18: false,
                     });
                     changed = true;
                 }
@@ -3099,6 +3545,7 @@ impl NovelStudioApp {
                                         label: "補充細節".to_string(),
                                         value: String::new(),
                                         enabled: true,
+                                        is_r18: false,
                                     });
                                     changed = true;
                                 }
@@ -3309,10 +3756,13 @@ impl NovelStudioApp {
         let valid_char_ids: Vec<String> =
             self.project.characters.iter().map(|c| c.id.clone()).collect();
         let mut valid_groups = self.project.character_groups.clone();
-        for c in &self.project.characters {
-            let g = c.group.trim();
-            if !g.is_empty() && !valid_groups.iter().any(|x| x == g) {
-                valid_groups.push(g.to_string());
+        for c in &mut self.project.characters {
+            c.ensure_groups();
+            for g in &c.groups {
+                let g = g.trim();
+                if !g.is_empty() && !valid_groups.iter().any(|x| x == g) {
+                    valid_groups.push(g.to_string());
+                }
             }
         }
 
@@ -3693,7 +4143,7 @@ impl NovelStudioApp {
                     .project
                     .characters
                     .iter()
-                    .filter(|c| c.group.trim() == gn.group_name)
+                    .filter(|c| c.has_group(&gn.group_name))
                     .map(|c| c.id.clone())
                     .collect();
 
@@ -4867,6 +5317,843 @@ impl NovelStudioApp {
         });
     }
 
+    // --- 模組 11：◆ AI 協作寫作（API Key ＋ 選擇場地／大綱／角色來寫） ---
+    fn build_selected_ai_context(&self) -> String {
+        let mut lines: Vec<String> = Vec::new();
+        let meta = &self.project.meta;
+        lines.push(format!("《{}》創作設定參考", meta.project_name));
+        lines.push(String::new());
+
+        if self.ai_inc_core {
+            lines.push("【核心定調】".to_string());
+            if !meta.genre.trim().is_empty() {
+                lines.push(format!("- 題材：{}", meta.genre.trim()));
+            }
+            if !meta.pov.trim().is_empty() {
+                lines.push(format!("- 敘事視角：{}", meta.pov.trim()));
+            }
+            for f in &meta.core_fields {
+                if f.enabled && !f.value.trim().is_empty() {
+                    lines.push(format!("- {}：{}", f.label.trim(), f.value.trim()));
+                }
+            }
+            lines.push(String::new());
+        }
+
+        if self.ai_inc_negative {
+            let active: Vec<_> = self
+                .project
+                .negative_rules
+                .iter()
+                .filter(|r| r.enabled)
+                .collect();
+            if !active.is_empty() {
+                lines.push("【⛔ 否定詞禁令（必須嚴格遵守）】".to_string());
+                for (idx, r) in active.iter().enumerate() {
+                    lines.push(format!("{}. [{}] {}", idx + 1, r.category, r.rule.trim()));
+                }
+                lines.push(String::new());
+            }
+        }
+
+        if self.ai_inc_world {
+            lines.push("【世界觀設定】".to_string());
+            for f in &self.project.worldbuilding.world_fields {
+                if f.enabled && !f.value.trim().is_empty() {
+                    lines.push(format!("- {}：{}", f.label.trim(), f.value.trim()));
+                }
+            }
+            lines.push(String::new());
+        }
+
+        // 選取的角色
+        let picked_chars: Vec<_> = self
+            .project
+            .characters
+            .iter()
+            .filter(|c| self.ai_selected_chars.contains(&c.id))
+            .collect();
+        if !picked_chars.is_empty() {
+            lines.push("【本段出場角色】".to_string());
+            for c in picked_chars {
+                let grp = if c.is_ungrouped() {
+                    String::new()
+                } else {
+                    format!("｜群組：{}", c.groups_display())
+                };
+                lines.push(format!("### {}（{}{grp}）", c.name, c.role));
+                if c.fields_initialized || !c.fields.is_empty() {
+                    for f in &c.fields {
+                        if f.enabled
+                            && !f.value.trim().is_empty()
+                            && (!f.is_r18 || self.ai_inc_r18)
+                        {
+                            lines.push(format!("- {}：{}", f.label.trim(), f.value.trim()));
+                        }
+                    }
+                } else {
+                    if !c.personality.trim().is_empty() {
+                        lines.push(format!("- 性格：{}", c.personality.trim()));
+                    }
+                    if !c.motivation.trim().is_empty() {
+                        lines.push(format!("- 動機：{}", c.motivation.trim()));
+                    }
+                }
+            }
+            lines.push(String::new());
+        }
+
+        if self.ai_inc_relations && !self.project.character_graph.relations.is_empty() {
+            lines.push("【◎ 角色與團體關係】".to_string());
+            let find_entity = |id: &str, is_grp: bool| -> String {
+                if is_grp {
+                    return format!("[團體] {id}");
+                }
+                self.project
+                    .characters
+                    .iter()
+                    .find(|c| c.id == id)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| "未知角色".to_string())
+            };
+            for rel in &self.project.character_graph.relations {
+                let involve_selected = self.ai_selected_chars.is_empty()
+                    || (!rel.from_is_group && self.ai_selected_chars.contains(&rel.from_char_id))
+                    || (!rel.to_is_group && self.ai_selected_chars.contains(&rel.to_char_id))
+                    || rel.from_is_group
+                    || rel.to_is_group;
+                if involve_selected {
+                    let arrow = if rel.bidirectional { "↔" } else { "→" };
+                    lines.push(format!(
+                        "- {} {} {}：{}",
+                        find_entity(&rel.from_char_id, rel.from_is_group),
+                        arrow,
+                        find_entity(&rel.to_char_id, rel.to_is_group),
+                        rel.label.trim()
+                    ));
+                }
+            }
+            lines.push(String::new());
+        }
+
+        // 選取的場地／地點
+        let picked_locs: Vec<_> = self
+            .project
+            .locations
+            .iter()
+            .filter(|l| self.ai_selected_locs.contains(&l.id))
+            .collect();
+        if !picked_locs.is_empty() {
+            lines.push("【本段故事場地／地點】".to_string());
+            for l in picked_locs {
+                let reg = if l.region.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!("（{}）", l.region.trim())
+                };
+                lines.push(format!("### {}{reg}", l.name.trim()));
+                if !l.atmosphere.trim().is_empty() {
+                    lines.push(format!("- 氛圍與感官：{}", l.atmosphere.trim()));
+                }
+                if !l.description.trim().is_empty() {
+                    lines.push(format!("- 場景說明：{}", l.description.trim()));
+                }
+            }
+            if self.ai_inc_relations && !self.project.location_links.is_empty() {
+                let loc_name = |lid: &str| -> String {
+                    self.project
+                        .locations
+                        .iter()
+                        .find(|l| l.id == lid)
+                        .map(|l| l.name.clone())
+                        .unwrap_or_else(|| "未知地點".to_string())
+                };
+                let rel_links: Vec<_> = self
+                    .project
+                    .location_links
+                    .iter()
+                    .filter(|lk| {
+                        self.ai_selected_locs.contains(&lk.from_loc_id)
+                            || self.ai_selected_locs.contains(&lk.to_loc_id)
+                    })
+                    .collect();
+                if !rel_links.is_empty() {
+                    lines.push("- **場地相對位置與路線**：".to_string());
+                    for lk in rel_links {
+                        let arrow = if lk.bidirectional { "↔" } else { "→" };
+                        let dir_str = if lk.direction.trim().is_empty() || lk.direction == "自由" {
+                            String::new()
+                        } else {
+                            format!(" [方位：{}]", lk.direction.trim())
+                        };
+                        lines.push(format!(
+                            "  - {} {} {}{}：{}",
+                            loc_name(&lk.from_loc_id),
+                            arrow,
+                            loc_name(&lk.to_loc_id),
+                            dir_str,
+                            lk.label.trim()
+                        ));
+                    }
+                }
+            }
+            lines.push(String::new());
+        }
+
+        // 選取的大綱
+        let picked_chaps: Vec<_> = self
+            .project
+            .outline
+            .chapters
+            .iter()
+            .filter(|ch| self.ai_selected_chapters.contains(&ch.id))
+            .collect();
+        if (self.ai_inc_full_outline
+            && (!self.project.outline.full_book_outline.trim().is_empty()
+                || !self.project.outline.premise_arc.trim().is_empty()))
+            || !picked_chaps.is_empty()
+        {
+            lines.push("【劇情大綱參考】".to_string());
+            if self.ai_inc_full_outline {
+                if !self.project.outline.premise_arc.trim().is_empty() {
+                    lines.push(format!(
+                        "- 起承轉合摘要：{}",
+                        self.project.outline.premise_arc.trim()
+                    ));
+                }
+                if !self.project.outline.full_book_outline.trim().is_empty() {
+                    lines.push(format!(
+                        "### 整本書總大綱\n{}",
+                        self.project.outline.full_book_outline.trim()
+                    ));
+                }
+            }
+            for ch in picked_chaps {
+                lines.push(format!("### {}：{}", ch.chapter_number, ch.title));
+                if !ch.summary.trim().is_empty() {
+                    lines.push(format!("- 摘要：{}", ch.summary.trim()));
+                }
+                if !ch.beats.trim().is_empty() {
+                    lines.push(format!("- 細綱：\n{}", ch.beats.trim()));
+                }
+                if !ch.pacing_notes.trim().is_empty() {
+                    lines.push(format!("- 節奏氛圍：{}", ch.pacing_notes.trim()));
+                }
+            }
+            lines.push(String::new());
+        }
+
+        if self.ai_inc_timeline && !self.project.timeline.is_empty() {
+            lines.push("【時間軸參考】".to_string());
+            for ev in &self.project.timeline {
+                lines.push(format!(
+                    "- [{}] {}：{}",
+                    ev.time_label.trim(),
+                    ev.title.trim(),
+                    ev.description.trim()
+                ));
+            }
+            lines.push(String::new());
+        }
+
+        lines.join("\n")
+    }
+
+    fn render_ai_studio_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("◆ 11. AI 協作寫作（API 連線與選材寫作台）");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .button(if self.show_api_settings_box {
+                        "▲ 收合 API 設定"
+                    } else {
+                        "◆ API Key 與模型設定"
+                    })
+                    .clicked()
+                {
+                    self.show_api_settings_box = !self.show_api_settings_box;
+                }
+            });
+        });
+        ui.label("勾選這段劇情要帶入的「場地」、「大綱」與「角色」，直接透過你的 API Key 讓 AI 撰寫並一鍵導入小說正文。");
+        ui.separator();
+
+        // 1. API Key 與模型設定（獨立存於本機，不會存進小說 .json 檔）
+        if self.show_api_settings_box {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("◆ API 連線設定（獨立儲存在本機，不會寫入小說 .json 檔）").strong());
+                });
+                ui.add_space(6.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("服務商：");
+                    let prev_provider = self.api_config.provider;
+                    egui::ComboBox::from_id_salt("ai_provider_cb")
+                        .selected_text(self.api_config.provider.label())
+                        .width(230.0)
+                        .show_ui(ui, |ui| {
+                            for p in [
+                                AiProvider::Gemini,
+                                AiProvider::OpenAiCompatible,
+                                AiProvider::Claude,
+                                AiProvider::Ollama,
+                                AiProvider::LocalOpenAi,
+                            ] {
+                                ui.selectable_value(&mut self.api_config.provider, p, p.label());
+                            }
+                        });
+                    if self.api_config.provider != prev_provider {
+                        self.api_config.model = self.api_config.provider.default_model().to_string();
+                        self.api_config.base_url =
+                            self.api_config.provider.default_base_url().to_string();
+                    }
+
+                    ui.label("模型：");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.api_config.model)
+                            .desired_width(170.0)
+                            .hint_text("模型名稱（如 locmodel）"),
+                    );
+                    if ui.small_button("套用本機 locmodel").clicked() {
+                        self.api_config.provider = AiProvider::Ollama;
+                        self.api_config.model = "locmodel".to_string();
+                        self.api_config.base_url = "http://localhost:11434".to_string();
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if self.api_config.provider.needs_api_key() {
+                        ui.label("API Key：");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.api_config.api_key)
+                                .password(!self.show_api_key)
+                                .desired_width(280.0)
+                                .hint_text("貼上你的 API Key..."),
+                        );
+                        if ui
+                            .small_button(if self.show_api_key { "隱藏" } else { "顯示" })
+                            .clicked()
+                        {
+                            self.show_api_key = !self.show_api_key;
+                        }
+                    }
+                    ui.label("Base URL：");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.api_config.base_url)
+                            .desired_width(240.0),
+                    );
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("創意溫度 (Temperature)：");
+                    ui.add(egui::Slider::new(&mut self.api_config.temperature, 0.0..=1.5));
+                    if ui.button("💾 儲存本機 API 設定").clicked() {
+                        match save_api_config(&self.api_config) {
+                            Ok(_) => {
+                                self.toast(ctx, "已將 API Key 安全儲存於本機設定檔");
+                                self.show_api_settings_box = false;
+                            }
+                            Err(e) => self.toast(ctx, e),
+                        }
+                    }
+                });
+            });
+            ui.add_space(8.0);
+        }
+
+        // 2. 選材區：選擇場地、大綱、角色、基本設定
+        ui.columns(2, |cols| {
+            // 左欄：素材勾選器（核心定調、否定詞、世界觀、關係與時間軸會自動完整帶入）
+            cols[0].vertical(|ui| {
+                ui.weak("※ 核心定調、否定詞、世界觀、關係圖與時間軸已設定為自動帶入。");
+
+                // 清除已不存在的選取 ID，確保計數準確
+                let valid_char_ids: HashSet<String> =
+                    self.project.characters.iter().map(|c| c.id.clone()).collect();
+                self.ai_selected_chars.retain(|id| valid_char_ids.contains(id));
+                let valid_loc_ids: HashSet<String> =
+                    self.project.locations.iter().map(|l| l.id.clone()).collect();
+                self.ai_selected_locs.retain(|id| valid_loc_ids.contains(id));
+                let valid_chap_ids: HashSet<String> = self
+                    .project
+                    .outline
+                    .chapters
+                    .iter()
+                    .map(|c| c.id.clone())
+                    .collect();
+                self.ai_selected_chapters
+                    .retain(|id| valid_chap_ids.contains(id));
+
+                ui.add_space(4.0);
+                // 選擇角色（支援依群組一鍵全選／取消）
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "1. 👥 選擇出場角色（已選 {}/{}）",
+                                self.ai_selected_chars.len(),
+                                self.project.characters.len()
+                            ))
+                            .strong(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("全不選").clicked() {
+                                self.ai_selected_chars.clear();
+                            }
+                            if ui.small_button("全選").clicked() {
+                                self.ai_selected_chars = valid_char_ids.clone();
+                            }
+                        });
+                    });
+
+                    // 收集角色群組並提供整組勾選／取消
+                    let mut groups: Vec<String> = Vec::new();
+                    for c in &self.project.characters {
+                        for g in &c.groups {
+                            let g = g.trim();
+                            if !g.is_empty() && !groups.iter().any(|x| x == g) {
+                                groups.push(g.to_string());
+                            }
+                        }
+                        if c.groups.is_empty() && !c.group.trim().is_empty() {
+                            let g = c.group.trim();
+                            if !groups.iter().any(|x| x == g) {
+                                groups.push(g.to_string());
+                            }
+                        }
+                    }
+                    let has_ungrouped = self
+                        .project
+                        .characters
+                        .iter()
+                        .any(|c| c.is_ungrouped());
+                    if !groups.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.weak("按群組勾選：");
+                            for g in &groups {
+                                let member_ids: Vec<String> = self
+                                    .project
+                                    .characters
+                                    .iter()
+                                    .filter(|c| c.has_group(g))
+                                    .map(|c| c.id.clone())
+                                    .collect();
+                                let mut all_picked = !member_ids.is_empty()
+                                    && member_ids
+                                        .iter()
+                                        .all(|id| self.ai_selected_chars.contains(id));
+                                if ui
+                                    .checkbox(&mut all_picked, format!("{g} ({})", member_ids.len()))
+                                    .changed()
+                                {
+                                    if all_picked {
+                                        for id in member_ids {
+                                            self.ai_selected_chars.insert(id);
+                                        }
+                                    } else {
+                                        for id in member_ids {
+                                            self.ai_selected_chars.remove(&id);
+                                        }
+                                    }
+                                }
+                            }
+                            if has_ungrouped {
+                                let member_ids: Vec<String> = self
+                                    .project
+                                    .characters
+                                    .iter()
+                                    .filter(|c| c.is_ungrouped())
+                                    .map(|c| c.id.clone())
+                                    .collect();
+                                let mut all_picked = member_ids
+                                    .iter()
+                                    .all(|id| self.ai_selected_chars.contains(id));
+                                if ui
+                                    .checkbox(&mut all_picked, format!("未分組 ({})", member_ids.len()))
+                                    .changed()
+                                {
+                                    if all_picked {
+                                        for id in member_ids {
+                                            self.ai_selected_chars.insert(id);
+                                        }
+                                    } else {
+                                        for id in member_ids {
+                                            self.ai_selected_chars.remove(&id);
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        ui.separator();
+                    }
+
+                    if self.project.characters.is_empty() {
+                        ui.weak("角色庫目前為空");
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            for c in &self.project.characters {
+                                let mut picked = self.ai_selected_chars.contains(&c.id);
+                                let label = if c.is_ungrouped() {
+                                    format!("{} ({})", c.name, c.role)
+                                } else {
+                                    format!("{} ({} · {})", c.name, c.role, c.groups_display())
+                                };
+                                if ui.checkbox(&mut picked, label).changed() {
+                                    if picked {
+                                        self.ai_selected_chars.insert(c.id.clone());
+                                    } else {
+                                        self.ai_selected_chars.remove(&c.id);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    ui.separator();
+                    ui.checkbox(&mut self.ai_inc_r18, "🔞 輸出給 AI 時帶入角色 R18 設定");
+                });
+
+                ui.add_space(6.0);
+                // 選擇場地／地點（支援依區域分組勾選）
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "2. ◉ 選擇場地／地點（已選 {}/{}）",
+                                self.ai_selected_locs.len(),
+                                self.project.locations.len()
+                            ))
+                            .strong(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("全不選").clicked() {
+                                self.ai_selected_locs.clear();
+                            }
+                            if ui.small_button("全選").clicked() {
+                                self.ai_selected_locs = valid_loc_ids.clone();
+                            }
+                        });
+                    });
+
+                    // 依區域分組一鍵勾選／取消
+                    let mut loc_regions: Vec<String> = Vec::new();
+                    for l in &self.project.locations {
+                        let r = l.region.trim();
+                        if !r.is_empty() && !loc_regions.iter().any(|x| x == r) {
+                            loc_regions.push(r.to_string());
+                        }
+                    }
+                    let has_unreg_loc = self
+                        .project
+                        .locations
+                        .iter()
+                        .any(|l| l.region.trim().is_empty());
+                    if !loc_regions.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.weak("按區域勾選：");
+                            for r in &loc_regions {
+                                let member_ids: Vec<String> = self
+                                    .project
+                                    .locations
+                                    .iter()
+                                    .filter(|l| l.region.trim() == r)
+                                    .map(|l| l.id.clone())
+                                    .collect();
+                                let mut all_picked = !member_ids.is_empty()
+                                    && member_ids
+                                        .iter()
+                                        .all(|id| self.ai_selected_locs.contains(id));
+                                if ui
+                                    .checkbox(&mut all_picked, format!("{r} ({})", member_ids.len()))
+                                    .changed()
+                                {
+                                    if all_picked {
+                                        for id in member_ids {
+                                            self.ai_selected_locs.insert(id);
+                                        }
+                                    } else {
+                                        for id in member_ids {
+                                            self.ai_selected_locs.remove(&id);
+                                        }
+                                    }
+                                }
+                            }
+                            if has_unreg_loc {
+                                let member_ids: Vec<String> = self
+                                    .project
+                                    .locations
+                                    .iter()
+                                    .filter(|l| l.region.trim().is_empty())
+                                    .map(|l| l.id.clone())
+                                    .collect();
+                                let mut all_picked = member_ids
+                                    .iter()
+                                    .all(|id| self.ai_selected_locs.contains(id));
+                                if ui
+                                    .checkbox(&mut all_picked, format!("未分區 ({})", member_ids.len()))
+                                    .changed()
+                                {
+                                    if all_picked {
+                                        for id in member_ids {
+                                            self.ai_selected_locs.insert(id);
+                                        }
+                                    } else {
+                                        for id in member_ids {
+                                            self.ai_selected_locs.remove(&id);
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        ui.separator();
+                    }
+
+                    if self.project.locations.is_empty() {
+                        ui.weak("地點庫目前為空");
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            for l in &self.project.locations {
+                                let mut picked = self.ai_selected_locs.contains(&l.id);
+                                let label = if l.region.trim().is_empty() {
+                                    l.name.clone()
+                                } else {
+                                    format!("{} ({})", l.name, l.region)
+                                };
+                                if ui.checkbox(&mut picked, label).changed() {
+                                    if picked {
+                                        self.ai_selected_locs.insert(l.id.clone());
+                                    } else {
+                                        self.ai_selected_locs.remove(&l.id);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+
+                ui.add_space(6.0);
+                // 選擇大綱
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.label(egui::RichText::new("3. ◇ 選擇劇情大綱").strong());
+                    ui.checkbox(&mut self.ai_inc_full_outline, "▤ 帶入「整本書總大綱」與起承轉合");
+                    if !self.project.outline.chapters.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            for ch in &self.project.outline.chapters {
+                                let mut picked = self.ai_selected_chapters.contains(&ch.id);
+                                let label = format!("{}：{}", ch.chapter_number, ch.title);
+                                if ui.checkbox(&mut picked, label).changed() {
+                                    if picked {
+                                        self.ai_selected_chapters.insert(ch.id.clone());
+                                    } else {
+                                        self.ai_selected_chapters.remove(&ch.id);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+
+                ui.add_space(6.0);
+                // 寫作提示詞與送出按鈕
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new("4. 寫作指令 (Prompt)").strong());
+                        for (lbl, preset) in [
+                            (
+                                "試寫正文",
+                                "請嚴格遵守以上否定詞與角色性格，根據選取的場地與大綱撰寫這一段正文（約 1,200 字），注重環境細節與對話張力。",
+                            ),
+                            (
+                                "展開細綱",
+                                "請根據以上選取的角色、場地與總大綱，幫我設計這一段落的 5 個具體情節節拍（Beats）與衝突轉折。",
+                            ),
+                            (
+                                "對話試寫",
+                                "請讓以上選取的角色在這個場地進行一場張力十足的對話戲，嚴格符合各自說話風格與隱藏動機。",
+                            ),
+                        ] {
+                            if ui.small_button(lbl).clicked() {
+                                self.ai_prompt = preset.to_string();
+                            }
+                        }
+                    });
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.ai_prompt)
+                            .desired_rows(4)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("告訴 AI 這段要怎麼寫..."),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let btn_text = if self.ai_running {
+                            "◆ AI 正在撰寫中..."
+                        } else {
+                            "▶ 呼叫 AI 開始寫作"
+                        };
+                        if ui
+                            .add_enabled(
+                                !self.ai_running,
+                                egui::Button::new(
+                                    egui::RichText::new(btn_text)
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(226, 168, 86)),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            let _ = save_api_config(&self.api_config);
+                            let context_str = self.build_selected_ai_context();
+                            let prompt_str = self.ai_prompt.clone();
+                            let cfg = self.api_config.clone();
+                            let (tx, rx) = mpsc::channel();
+                            self.ai_rx = Some(rx);
+                            self.ai_running = true;
+                            self.ai_error = None;
+                            std::thread::spawn(move || {
+                                let res = call_ai(&cfg, &context_str, &prompt_str);
+                                let _ = tx.send(res);
+                            });
+                        }
+
+                        if ui.small_button("⎘ 複製送出的完整設定+Prompt").clicked() {
+                            let full = format!(
+                                "{}\n---\n\n{}",
+                                self.build_selected_ai_context(),
+                                self.ai_prompt
+                            );
+                            ctx.copy_text(full);
+                            self.toast(ctx, "已複製選取設定與 Prompt");
+                        }
+                    });
+                });
+            });
+
+            // 右欄：AI 生成結果與導入正文
+            cols[1].vertical(|ui| {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let out_words = self
+                            .ai_output
+                            .chars()
+                            .filter(|c| !c.is_whitespace())
+                            .count();
+                        ui.label(
+                            egui::RichText::new(format!("AI 撰寫結果（{out_words} 字）"))
+                                .strong(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(!self.ai_output.is_empty(), egui::Button::new("⎘ 複製結果"))
+                                .clicked()
+                            {
+                                ctx.copy_text(self.ai_output.clone());
+                                self.toast(ctx, "已複製 AI 生成結果");
+                            }
+                        });
+                    });
+
+                    if let Some(err) = &self.ai_error {
+                        ui.colored_label(egui::Color32::from_rgb(229, 107, 115), err);
+                    }
+
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.ai_output)
+                            .desired_rows(22)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("按下左側「▶ 呼叫 AI 開始寫作」後，生成的內容會顯示在這裡..."),
+                    );
+
+                    ui.add_space(6.0);
+                    if !self.ai_output.trim().is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.weak("導入到「9. ✎ 小說正文」：");
+                            if !self.project.draft_chapters.is_empty() {
+                                if self.ai_target_draft_id.is_none()
+                                    || !self
+                                        .project
+                                        .draft_chapters
+                                        .iter()
+                                        .any(|d| Some(&d.id) == self.ai_target_draft_id.as_ref())
+                                {
+                                    self.ai_target_draft_id =
+                                        self.project.draft_chapters.first().map(|d| d.id.clone());
+                                }
+                                let target_lbl = self
+                                    .ai_target_draft_id
+                                    .as_ref()
+                                    .and_then(|id| {
+                                        self.project.draft_chapters.iter().find(|d| &d.id == id)
+                                    })
+                                    .map(|d| format!("{}：{}", d.chapter_number, d.title))
+                                    .unwrap_or_else(|| "選擇章節".to_string());
+
+                                egui::ComboBox::from_id_salt("ai_target_draft_cb")
+                                    .selected_text(target_lbl)
+                                    .width(170.0)
+                                    .show_ui(ui, |ui| {
+                                        for d in &self.project.draft_chapters {
+                                            let lbl = format!("{}：{}", d.chapter_number, d.title);
+                                            if ui
+                                                .selectable_label(
+                                                    self.ai_target_draft_id.as_ref() == Some(&d.id),
+                                                    lbl,
+                                                )
+                                                .clicked()
+                                            {
+                                                self.ai_target_draft_id = Some(d.id.clone());
+                                            }
+                                        }
+                                    });
+
+                                if ui.button("⇩ 接續加入該章末尾").clicked() {
+                                    if let Some(tid) = self.ai_target_draft_id.clone() {
+                                        let mut imported_msg: Option<String> = None;
+                                        if let Some(d) = self
+                                            .project
+                                            .draft_chapters
+                                            .iter_mut()
+                                            .find(|d| d.id == tid)
+                                        {
+                                            if !d.content.trim().is_empty() {
+                                                d.content.push_str("\n\n");
+                                            }
+                                            d.content.push_str(self.ai_output.trim());
+                                            d.updated_at = now_iso();
+                                            imported_msg = Some(format!(
+                                                "已導入「{} {}」",
+                                                d.chapter_number, d.title
+                                            ));
+                                        }
+                                        if let Some(msg) = imported_msg {
+                                            self.mark_dirty();
+                                            self.toast(ctx, msg);
+                                        }
+                                    }
+                                }
+                            }
+
+                            if ui.button("＋ 存為新章節正文").clicked() {
+                                let next = self.project.draft_chapters.len() + 1;
+                                let draft = DraftChapter {
+                                    chapter_number: format!("第 {next} 章"),
+                                    title: "AI 協作初稿".to_string(),
+                                    content: self.ai_output.trim().to_string(),
+                                    ..Default::default()
+                                };
+                                self.selected_draft_id = Some(draft.id.clone());
+                                self.project.draft_chapters.push(draft);
+                                self.mark_dirty();
+                                self.toast(ctx, "已建立新章節並導入正文");
+                            }
+                        });
+                    }
+                });
+            });
+        });
+    }
+
     // ------------------------------------------------------------------------
     // 彈窗 1：封存新版本快照
     // ------------------------------------------------------------------------
@@ -5113,10 +6400,10 @@ impl NovelStudioApp {
                         }
                         NavTab::Characters => {
                             for c in &s.characters {
-                                let group_txt = if c.group.trim().is_empty() {
+                                let group_txt = if c.is_ungrouped() {
                                     String::new()
                                 } else {
-                                    format!("｜群組：{}", c.group.trim())
+                                    format!("｜群組：{}", c.groups_display())
                                 };
                                 ui.label(
                                     egui::RichText::new(format!(
@@ -5280,6 +6567,7 @@ impl NovelStudioApp {
                                 ui.add_space(4.0);
                             }
                         }
+                        NavTab::AiStudio => {}
                     });
 
                 ui.separator();
@@ -5421,6 +6709,7 @@ impl NovelStudioApp {
                         ui.checkbox(&mut self.export_opts.sec_meta, "🎯 核心定調");
                         ui.checkbox(&mut self.export_opts.sec_negative, "⛔ 否定詞");
                         ui.checkbox(&mut self.export_opts.sec_characters, "👥 角色庫");
+                        ui.checkbox(&mut self.export_opts.include_r18, "🔞 帶入角色 R18 設定");
                         ui.checkbox(&mut self.export_opts.sec_worldbuilding, "🌍 世界觀");
                         ui.checkbox(&mut self.export_opts.sec_locations, "◉ 地點庫");
                         ui.checkbox(&mut self.export_opts.sec_outline, "◇ 劇情大綱");
