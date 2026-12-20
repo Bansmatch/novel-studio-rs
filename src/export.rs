@@ -25,6 +25,7 @@ pub struct ExportOptions {
     pub sec_relations: bool,
     pub sec_draft: bool,
     pub sec_inspiration: bool,
+    pub include_r18: bool,
 }
 
 impl Default for ExportOptions {
@@ -47,6 +48,7 @@ impl Default for ExportOptions {
             sec_relations: true,
             sec_draft: false,
             sec_inspiration: false,
+            include_r18: false,
         }
     }
 }
@@ -150,15 +152,18 @@ pub fn build_export_markdown(data: &ProjectSnapshotData, opts: &ExportOptions) -
                 } else {
                     c.name.trim()
                 };
-                let group_suffix = if c.group.trim().is_empty() {
+                let group_suffix = if c.is_ungrouped() {
                     String::new()
                 } else {
-                    format!("｜群組：{}", c.group.trim())
+                    format!("｜群組：{}", c.groups_display())
                 };
                 lines.push(format!("### {}（{}{group_suffix}）", name, c.role));
                 if c.fields_initialized || !c.fields.is_empty() {
                     for field in &c.fields {
-                        if field.enabled && !field.value.trim().is_empty() {
+                        if field.enabled
+                            && !field.value.trim().is_empty()
+                            && (!field.is_r18 || opts.include_r18)
+                        {
                             let label = if field.label.trim().is_empty() {
                                 "角色設定"
                             } else {
