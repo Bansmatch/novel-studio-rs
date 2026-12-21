@@ -1,7 +1,8 @@
 use crate::ai::{call_ai, load_api_config, save_api_config, AiProvider, ApiConfig};
 use crate::export::{build_export_markdown, markdown_to_plain_text, ExportMode, ExportOptions};
 use crate::model::{
-    format_date_short, format_datetime, generate_id, now_iso, suggest_next_version,
+    format_date_short, format_datetime, generate_id, location_hierarchy_path,
+    location_is_descendant, now_iso, ordered_location_indices, suggest_next_version,
     ChapterOutline, Character, CharacterGraphNode, CharacterRelation, CoreField, DraftChapter,
     DraftRevision, GroupGraphNode, InspirationItem, LocationItem, LocationLink, LoreEntry,
     NegativeRule, NovelProject, TimelineEvent, TimelineSubEvent, VersionSnapshot,
@@ -81,11 +82,13 @@ pub struct NovelStudioApp {
 
     // 靈感池新增與篩選
     insp_filter: String,
+    insp_show_r18: bool,
     show_add_insp: bool,
     editing_insp_id: Option<String>,
     new_insp_tag: String,
     new_insp_title: String,
     new_insp_content: String,
+    new_insp_r18: bool,
 
     // 封存新版本彈窗
     show_snapshot_modal: bool,
@@ -120,6 +123,7 @@ pub struct NovelStudioApp {
     ai_inc_full_outline: bool,
     ai_inc_timeline: bool,
     ai_inc_r18: bool,
+    char_output_inc_r18: bool,
     ai_selected_chars: HashSet<String>,
     ai_selected_locs: HashSet<String>,
     ai_selected_chapters: HashSet<String>,
@@ -215,11 +219,13 @@ impl NovelStudioApp {
             show_inspiration: true,
             dark_mode: true,
             insp_filter: "全部".to_string(),
+            insp_show_r18: true,
             show_add_insp: false,
             editing_insp_id: None,
             new_insp_tag: "想法".to_string(),
             new_insp_title: String::new(),
             new_insp_content: String::new(),
+            new_insp_r18: false,
             show_snapshot_modal: false,
             snap_tag_input: String::new(),
             snap_prompt_input: String::new(),
@@ -242,6 +248,7 @@ impl NovelStudioApp {
             ai_inc_full_outline: true,
             ai_inc_timeline: true,
             ai_inc_r18: false,
+            char_output_inc_r18: false,
             ai_selected_chars,
             ai_selected_locs,
             ai_selected_chapters,
@@ -896,42 +903,50 @@ impl NovelStudioApp {
                         .desired_width(f32::INFINITY)
                         .hint_text("記下片段、台詞或意象..."),
                 );
-                if ui.button("加入靈感池").clicked() {
-                    let raw_title = self.new_insp_title.trim().to_string();
-                    let raw_content = self.new_insp_content.trim().to_string();
-                    if raw_title.is_empty() && raw_content.is_empty() {
-                        self.toast(ctx, "請輸入標題或靈感內容");
-                    } else {
-                        let final_title = if raw_title.is_empty() {
-                            let preview: String = raw_content.chars().take(12).collect();
-                            if raw_content.chars().count() > 12 {
-                                format!("{preview}…")
-                            } else {
-                                preview
-                            }
+                ui.horizontal(|ui| {
+                    if ui.button("加入靈感池").clicked() {
+                        let raw_title = self.new_insp_title.trim().to_string();
+                        let raw_content = self.new_insp_content.trim().to_string();
+                        if raw_title.is_empty() && raw_content.is_empty() {
+                            self.toast(ctx, "請輸入標題或靈感內容");
                         } else {
-                            raw_title
-                        };
-                        self.project.inspiration_pool.insert(
-                            0,
-                            InspirationItem {
-                                id: generate_id("insp"),
-                                tag: self.new_insp_tag.clone(),
-                                title: final_title,
-                                content: raw_content,
-                                created_at: now_iso(),
-                            },
-                        );
-                        if self.insp_filter != "全部" && self.insp_filter != self.new_insp_tag {
-                            self.insp_filter = "全部".to_string();
+                            let final_title = if raw_title.is_empty() {
+                                let preview: String = raw_content.chars().take(12).collect();
+                                if raw_content.chars().count() > 12 {
+                                    format!("{preview}…")
+                                } else {
+                                    preview
+                                }
+                            } else {
+                                raw_title
+                            };
+                            self.project.inspiration_pool.insert(
+                                0,
+                                InspirationItem {
+                                    id: generate_id("insp"),
+                                    tag: self.new_insp_tag.clone(),
+                                    title: final_title,
+                                    content: raw_content,
+                                    created_at: now_iso(),
+                                    is_r18: self.new_insp_r18,
+                                },
+                            );
+                            if self.insp_filter != "全部" && self.insp_filter != self.new_insp_tag {
+                                self.insp_filter = "全部".to_string();
+                            }
+                            if self.new_insp_r18 {
+                                self.insp_show_r18 = true;
+                            }
+                            self.new_insp_title.clear();
+                            self.new_insp_content.clear();
+                            self.new_insp_r18 = false;
+                            self.show_add_insp = false;
+                            self.mark_dirty();
+                            self.toast(ctx, "已加入靈感池");
                         }
-                        self.new_insp_title.clear();
-                        self.new_insp_content.clear();
-                        self.show_add_insp = false;
-                        self.mark_dirty();
-                        self.toast(ctx, "已加入靈感池");
                     }
-                }
+                    ui.checkbox(&mut self.new_insp_r18, "🔞 R18");
+                });
             });
         }
 
@@ -942,6 +957,7 @@ impl NovelStudioApp {
                     self.insp_filter = tag.to_string();
                 }
             }
+            ui.checkbox(&mut self.insp_show_r18, "🔞 顯示 R18");
         });
         ui.separator();
 
@@ -951,6 +967,9 @@ impl NovelStudioApp {
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             for item in &mut self.project.inspiration_pool {
+                if !self.insp_show_r18 && item.is_r18 {
+                    continue;
+                }
                 if self.insp_filter != "全部" && item.tag != self.insp_filter {
                     continue;
                 }
@@ -990,6 +1009,7 @@ impl NovelStudioApp {
                             if ui.button("✓ 完成修正").clicked() {
                                 self.editing_insp_id = None;
                             }
+                            changed |= ui.checkbox(&mut item.is_r18, "🔞 R18").changed();
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -1006,6 +1026,12 @@ impl NovelStudioApp {
                                 egui::Color32::from_rgb(226, 168, 86),
                                 format!("[{}]", item.tag),
                             );
+                            if item.is_r18 {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(229, 107, 115),
+                                    "[🔞 R18]",
+                                );
+                            }
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -1564,45 +1590,64 @@ impl NovelStudioApp {
                             (
                                 "氣質／性格",
                                 &[
-                                    "溫柔腹黑",
-                                    "高冷寡言",
-                                    "陽光開朗",
-                                    "病嬌執著",
-                                    "理性克制",
-                                    "厭世慵懶",
-                                    "傲嬌嘴硬",
-                                    "敏銳多疑",
-                                    "病弱易碎",
+                                    "溫柔",
+                                    "腹黑",
+                                    "高冷",
+                                    "寡言",
+                                    "陽光",
+                                    "開朗",
+                                    "病嬌",
+                                    "執著",
+                                    "理性",
+                                    "克制",
+                                    "厭世",
+                                    "慵懶",
+                                    "傲嬌",
+                                    "嘴硬",
+                                    "敏銳",
+                                    "多疑",
+                                    "病弱",
+                                    "易碎",
                                     "天然呆",
+                                    "可愛",
                                 ],
                             ),
                             (
                                 "身材／體型",
                                 &[
-                                    "高挑修長",
-                                    "偏瘦蒼白",
-                                    "纖細單薄",
-                                    "嬌小靈巧",
-                                    "勻稱精實",
-                                    "寬肩窄腰",
+                                    "高挑",
+                                    "修長",
+                                    "偏瘦",
+                                    "蒼白",
+                                    "纖細",
+                                    "單薄",
+                                    "嬌小",
+                                    "靈巧",
+                                    "勻稱",
+                                    "精實",
+                                    "寬肩",
+                                    "窄腰",
                                     "曲線窈窕",
-                                    "微胖可愛",
-                                    "健壯挺拔",
+                                    "微胖",
+                                    "健壯",
+                                    "挺拔",
                                 ],
                             ),
                             (
                                 "髮型／五官",
                                 &[
-                                    "黑長直髮",
-                                    "短髮俐落",
-                                    "微捲長髮",
-                                    "銀白髮色",
+                                    "黑髮",
+                                    "銀白髮",
+                                    "長髮",
+                                    "短髮",
+                                    "直髮",
+                                    "微捲",
                                     "單馬尾",
                                     "雙馬尾",
                                     "戴無框眼鏡",
                                     "眼角淚痣",
                                     "眼神銳利",
-                                    "溫柔下垂眼",
+                                    "下垂眼",
                                 ],
                             ),
                             (
@@ -1611,11 +1656,15 @@ impl NovelStudioApp {
                                     "校園制服",
                                     "深色長大衣",
                                     "俐落西裝",
-                                    "寬鬆居家",
-                                    "復古文青",
-                                    "雨衣風衣",
+                                    "寬鬆",
+                                    "居家服",
+                                    "復古",
+                                    "文青",
+                                    "雨衣",
+                                    "風衣",
                                     "華麗禮服",
-                                    "運動休閒",
+                                    "運動風",
+                                    "休閒",
                                     "有舊傷疤",
                                     "氣場壓迫",
                                 ],
@@ -1891,7 +1940,10 @@ impl NovelStudioApp {
                         ch.name.trim()
                     };
                     for f in &ch.fields {
-                        if f.enabled && !f.value.trim().is_empty() {
+                        if f.enabled
+                            && !f.value.trim().is_empty()
+                            && (!f.is_r18 || self.char_output_inc_r18)
+                        {
                             let lbl = if f.label.trim().is_empty() {
                                 "設定"
                             } else {
@@ -1908,6 +1960,7 @@ impl NovelStudioApp {
                             if ui.button("⎘ 一鍵複製此角色詳情").clicked() {
                                 copy_char_msg = Some((cname.to_string(), char_output.clone()));
                             }
+                            ui.checkbox(&mut self.char_output_inc_r18, "🔞 R18 版");
                         });
                     });
                     ui.add(
@@ -2511,22 +2564,65 @@ impl NovelStudioApp {
             let base_w = 152.0_f32 * zoom;
             let base_h = 56.0_f32 * zoom;
 
-            let loc_rect = |locs: &[LocationItem], id: &str| -> egui::Rect {
-                locs.iter()
-                    .find(|l| l.id == id)
-                    .map(|l| {
-                        let sc = l.size_scale.clamp(0.5, 2.2);
-                        egui::Rect::from_center_size(
-                            to_screen(l.x, l.y),
-                            egui::vec2(base_w * sc, base_h * sc),
-                        )
-                    })
-                    .unwrap_or_else(|| {
-                        egui::Rect::from_center_size(
-                            canvas_rect.center(),
-                            egui::vec2(base_w, base_h),
-                        )
-                    })
+            // 計算每個地點的階層深度與子節點關係，並由內而外計算包覆框 (Container Rect)
+            let ordered_map_locs = ordered_location_indices(&self.project.locations);
+            let mut has_children: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            for l in &self.project.locations {
+                if let Some(pid) = &l.parent_id {
+                    if self.project.locations.iter().any(|p| &p.id == pid && p.id != l.id) {
+                        has_children.insert(pid.clone());
+                    }
+                }
+            }
+
+            let mut rect_map: std::collections::HashMap<String, egui::Rect> =
+                std::collections::HashMap::new();
+            // 先為每個地點建立基礎矩形
+            for l in &self.project.locations {
+                let sc = l.size_scale.clamp(0.5, 2.2);
+                let r = egui::Rect::from_center_size(
+                    to_screen(l.x, l.y),
+                    egui::vec2(base_w * sc, base_h * sc),
+                );
+                rect_map.insert(l.id.clone(), r);
+            }
+            // 由最深層往上合併子地點的外框，讓上層地點把下層地點包在裡面
+            let pad_x = 20.0_f32 * zoom;
+            let pad_top = 34.0_f32 * zoom;
+            let pad_bottom = 18.0_f32 * zoom;
+            for &(idx, _depth) in ordered_map_locs.iter().rev() {
+                let pid = &self.project.locations[idx].id;
+                let mut child_union: Option<egui::Rect> = None;
+                for c in &self.project.locations {
+                    if c.parent_id.as_deref() == Some(pid.as_str()) && c.id != *pid {
+                        if let Some(&cr) = rect_map.get(&c.id) {
+                            child_union = Some(match child_union {
+                                Some(u) => u.union(cr),
+                                None => cr,
+                            });
+                        }
+                    }
+                }
+                if let Some(u) = child_union {
+                    let wrapped = egui::Rect::from_min_max(
+                        egui::pos2(u.min.x - pad_x, u.min.y - pad_top),
+                        egui::pos2(u.max.x + pad_x, u.max.y + pad_bottom),
+                    );
+                    if let Some(cur) = rect_map.get_mut(pid) {
+                        // 若父節點本身較小，擴張包覆所有子地點
+                        *cur = wrapped;
+                    }
+                }
+            }
+
+            let loc_rect = |id: &str| -> egui::Rect {
+                rect_map.get(id).copied().unwrap_or_else(|| {
+                    egui::Rect::from_center_size(
+                        canvas_rect.center(),
+                        egui::vec2(base_w, base_h),
+                    )
+                })
             };
             let rect_edge_dist = |rect: egui::Rect, d: egui::Vec2| -> f32 {
                 let hw = rect.width() * 0.5 + 4.0;
@@ -2545,8 +2641,8 @@ impl NovelStudioApp {
             let mut route_pills: Vec<RoutePill> = Vec::new();
 
             for link in &self.project.location_links {
-                let r1 = loc_rect(&self.project.locations, &link.from_loc_id);
-                let r2 = loc_rect(&self.project.locations, &link.to_loc_id);
+                let r1 = loc_rect(&link.from_loc_id);
+                let r2 = loc_rect(&link.to_loc_id);
                 let p1 = r1.center();
                 let p2 = r2.center();
                 let delta = p2 - p1;
@@ -2616,7 +2712,7 @@ impl NovelStudioApp {
             if self.loc_map_connect_mode {
                 if let Some(fid) = &self.loc_map_connect_from {
                     if let Some(hover) = canvas_resp.hover_pos() {
-                        let p1 = loc_rect(&self.project.locations, fid).center();
+                        let p1 = loc_rect(fid).center();
                         painter.line_segment(
                             [p1, hover],
                             egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(245, 200, 110)),
@@ -2634,11 +2730,15 @@ impl NovelStudioApp {
             if primary_pressed {
                 if let Some(pos) = pointer_pos {
                     if canvas_rect.contains(pos) {
-                        // 先檢查是否點到右下角縮放控制點
+                        // 先檢查是否點到右下角縮放控制點（由內層往外層判定）
                         let mut hit_resize: Option<String> = None;
                         if !self.loc_map_connect_mode {
-                            for l in self.project.locations.iter().rev() {
-                                let r = loc_rect(&self.project.locations, &l.id);
+                            for &(idx, _) in ordered_map_locs.iter().rev() {
+                                let l = &self.project.locations[idx];
+                                if has_children.contains(&l.id) {
+                                    continue;
+                                }
+                                let r = loc_rect(&l.id);
                                 let handle_rect = egui::Rect::from_min_max(
                                     egui::pos2(r.right() - 16.0, r.bottom() - 16.0),
                                     r.max + egui::vec2(4.0, 4.0),
@@ -2654,12 +2754,11 @@ impl NovelStudioApp {
                             self.loc_map_selected_id = Some(rid.clone());
                             self.loc_map_resizing = Some(rid);
                         } else {
-                            let hit_loc = self
-                                .project
-                                .locations
+                            let hit_loc = ordered_map_locs
                                 .iter()
                                 .rev()
-                                .find(|l| loc_rect(&self.project.locations, &l.id).contains(pos))
+                                .map(|&(idx, _)| &self.project.locations[idx])
+                                .find(|l| loc_rect(&l.id).contains(pos))
                                 .map(|l| l.id.clone());
 
                             if self.loc_map_connect_mode {
@@ -2725,12 +2824,17 @@ impl NovelStudioApp {
                         }
                     } else if !self.loc_map_connect_mode {
                         if let Some(drag_id) = &self.loc_map_dragging {
-                            if let Some(loc) =
-                                self.project.locations.iter_mut().find(|l| &l.id == drag_id)
-                            {
-                                loc.x += delta.x / zoom;
-                                loc.y += delta.y / zoom;
-                                changed = true;
+                            let dx = delta.x / zoom;
+                            let dy = delta.y / zoom;
+                            let snapshot = self.project.locations.clone();
+                            for loc in &mut self.project.locations {
+                                if loc.id == *drag_id
+                                    || location_is_descendant(&snapshot, &loc.id, drag_id)
+                                {
+                                    loc.x += dx;
+                                    loc.y += dy;
+                                    changed = true;
+                                }
                             }
                         }
                     }
@@ -2742,15 +2846,65 @@ impl NovelStudioApp {
                 self.loc_map_panning = false;
             }
 
-            // 繪製地點卡片
-            for loc in &self.project.locations {
+            // 繪製地點卡片（由外層容器到內層子地點依序繪製）
+            for &(idx, depth) in &ordered_map_locs {
+                let loc = &self.project.locations[idx];
                 let sc = loc.size_scale.clamp(0.5, 2.2);
-                let rect = egui::Rect::from_center_size(
-                    to_screen(loc.x, loc.y),
-                    egui::vec2(base_w * sc, base_h * sc),
-                );
+                let rect = loc_rect(&loc.id);
+                let is_container = has_children.contains(&loc.id);
                 let is_from = self.loc_map_connect_from.as_ref() == Some(&loc.id);
                 let is_sel = self.loc_map_selected_id.as_ref() == Some(&loc.id);
+                let name_disp = if loc.name.trim().is_empty() {
+                    "未命名地點"
+                } else {
+                    loc.name.trim()
+                };
+                let reg_disp = if loc.region.trim().is_empty() {
+                    "未分區"
+                } else {
+                    loc.region.trim()
+                };
+
+                if is_container {
+                    let bg = if is_from {
+                        egui::Color32::from_rgba_unmultiplied(68, 56, 30, 120)
+                    } else if is_sel {
+                        egui::Color32::from_rgba_unmultiplied(44, 62, 68, 120)
+                    } else if depth == 0 {
+                        egui::Color32::from_rgba_unmultiplied(30, 44, 52, 110)
+                    } else {
+                        egui::Color32::from_rgba_unmultiplied(36, 52, 50, 130)
+                    };
+                    let border = if is_from || is_sel {
+                        egui::Color32::from_rgb(226, 168, 86)
+                    } else {
+                        egui::Color32::from_rgb(104, 184, 212)
+                    };
+                    painter.rect_filled(rect, 10.0, bg);
+                    painter.rect_stroke(
+                        rect,
+                        10.0,
+                        egui::Stroke::new(
+                            if is_from || is_sel { 2.4_f32 } else { 1.6_f32 },
+                            border,
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                    let header_txt = if loc.region.trim().is_empty() {
+                        name_disp.to_string()
+                    } else {
+                        format!("{name_disp}（{reg_disp}）")
+                    };
+                    painter.text(
+                        egui::pos2(rect.left() + 12.0 * zoom, rect.top() + 16.0 * zoom),
+                        egui::Align2::LEFT_CENTER,
+                        header_txt,
+                        egui::FontId::proportional((13.5 * zoom).clamp(9.5, 22.0)),
+                        border,
+                    );
+                    continue;
+                }
+
                 let bg = if is_from {
                     egui::Color32::from_rgb(56, 46, 26)
                 } else if is_sel {
@@ -2770,16 +2924,6 @@ impl NovelStudioApp {
                     egui::Stroke::new(if is_from || is_sel { 2.4_f32 } else { 1.3_f32 }, border),
                     egui::StrokeKind::Inside,
                 );
-                let name_disp = if loc.name.trim().is_empty() {
-                    "未命名地點"
-                } else {
-                    loc.name.trim()
-                };
-                let reg_disp = if loc.region.trim().is_empty() {
-                    "未分區"
-                } else {
-                    loc.region.trim()
-                };
                 painter.text(
                     egui::pos2(rect.center().x, rect.top() + rect.height() * 0.35),
                     egui::Align2::CENTER_CENTER,
@@ -2918,8 +3062,6 @@ impl NovelStudioApp {
             return;
         }
 
-        ui.label("集中管理故事中的關鍵場景、建築與區域，可在「7. ◈ 時間軸」中直接複選關聯地點。");
-
         // 區域篩選列
         let mut regions: Vec<String> = Vec::new();
         for l in &self.project.locations {
@@ -2968,34 +3110,92 @@ impl NovelStudioApp {
         let mut delete_id: Option<String> = None;
         let mut move_up: Option<usize> = None;
         let mut move_down: Option<usize> = None;
+        let mut add_child_for: Option<(String, String)> = None;
         let total = self.project.locations.len();
+        let loc_snapshot = self.project.locations.clone();
+        let ordered_locs = ordered_location_indices(&loc_snapshot);
 
-        for idx in 0..total {
+        for (idx, depth) in ordered_locs {
             let matches = self.location_region_filter == "全部"
                 || self.project.locations[idx].region.trim() == self.location_region_filter;
             if !matches {
                 continue;
             }
-            let loc = &mut self.project.locations[idx];
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("地點名稱：");
-                    changed |= ui
-                        .add(
-                            egui::TextEdit::singleline(&mut loc.name)
-                                .desired_width(200.0)
-                                .hint_text("例：舊南站二號月台"),
-                        )
-                        .changed();
-                    ui.label("區域：");
-                    changed |= ui
-                        .add(
-                            egui::TextEdit::singleline(&mut loc.region)
-                                .desired_width(150.0)
-                                .hint_text("例：霧港市舊支線"),
-                        )
-                        .changed();
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let loc_id = self.project.locations[idx].id.clone();
+            let loc_region_cur = self.project.locations[idx].region.clone();
+            let parent_disp = self.project.locations[idx]
+                .parent_id
+                .as_deref()
+                .and_then(|pid| loc_snapshot.iter().find(|l| l.id == pid))
+                .map(|p| {
+                    if p.name.trim().is_empty() {
+                        "未命名地點".to_string()
+                    } else {
+                        p.name.trim().to_string()
+                    }
+                })
+                .unwrap_or_else(|| "無（頂層地點）".to_string());
+
+            ui.horizontal(|ui| {
+                if depth > 0 {
+                    ui.add_space((depth as f32) * 24.0);
+                }
+                let loc = &mut self.project.locations[idx];
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if depth > 0 {
+                            ui.weak("└─");
+                        }
+                        ui.label("地點名稱：");
+                        changed |= ui
+                            .add(
+                                egui::TextEdit::singleline(&mut loc.name)
+                                    .desired_width(180.0)
+                                    .hint_text("例：舊南站二號月台"),
+                            )
+                            .changed();
+                        ui.label("區域：");
+                        changed |= ui
+                            .add(
+                                egui::TextEdit::singleline(&mut loc.region)
+                                    .desired_width(130.0)
+                                    .hint_text("例：霧港市舊支線"),
+                            )
+                            .changed();
+                        ui.label("上層地點：");
+                        egui::ComboBox::from_id_salt(format!("loc_parent_{}", loc.id))
+                            .selected_text(parent_disp)
+                            .width(140.0)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(loc.parent_id.is_none(), "無（頂層地點）")
+                                    .clicked()
+                                {
+                                    loc.parent_id = None;
+                                    changed = true;
+                                }
+                                for cand in &loc_snapshot {
+                                    if cand.id == loc.id
+                                        || location_is_descendant(&loc_snapshot, &cand.id, &loc.id)
+                                    {
+                                        continue;
+                                    }
+                                    let cname = if cand.name.trim().is_empty() {
+                                        "未命名地點"
+                                    } else {
+                                        cand.name.trim()
+                                    };
+                                    let is_cur = loc.parent_id.as_deref() == Some(cand.id.as_str());
+                                    if ui.selectable_label(is_cur, cname).clicked() {
+                                        loc.parent_id = Some(cand.id.clone());
+                                        changed = true;
+                                    }
+                                }
+                            });
+
+                        if ui.small_button("＋ 子地點").clicked() {
+                            add_child_for = Some((loc_id.clone(), loc_region_cur.clone()));
+                        }
                         if ui.button("× 刪除").clicked() {
                             delete_id = Some(loc.id.clone());
                         }
@@ -3009,31 +3209,55 @@ impl NovelStudioApp {
                             move_up = Some(idx);
                         }
                     });
+
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("氛圍與感官特徵").small().weak());
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut loc.atmosphere)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("氣味、光線、聲音或氣候特徵..."),
+                        )
+                        .changed();
+
+                    ui.label(egui::RichText::new("詳細描述與故事功能").small().weak());
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::multiline(&mut loc.description)
+                                .desired_rows(2)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("此地點在故事中的作用、隱藏線索或路線關係..."),
+                        )
+                        .changed();
                 });
-
-                ui.add_space(4.0);
-                ui.label(egui::RichText::new("氛圍與感官特徵").small().weak());
-                changed |= ui
-                    .add(
-                        egui::TextEdit::singleline(&mut loc.atmosphere)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("氣味、光線、聲音或氣候特徵..."),
-                    )
-                    .changed();
-
-                ui.label(egui::RichText::new("詳細描述與故事功能").small().weak());
-                changed |= ui
-                    .add(
-                        egui::TextEdit::multiline(&mut loc.description)
-                            .desired_rows(2)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("此地點在故事中的作用、隱藏線索或路線關係..."),
-                    )
-                    .changed();
             });
             ui.add_space(6.0);
         }
 
+        if let Some((pid, pregion)) = add_child_for {
+            let sibling_cnt = self
+                .project
+                .locations
+                .iter()
+                .filter(|l| l.parent_id.as_deref() == Some(pid.as_str()))
+                .count();
+            let (px, py) = self
+                .project
+                .locations
+                .iter()
+                .find(|l| l.id == pid)
+                .map(|p| (p.x, p.y))
+                .unwrap_or((320.0, 210.0));
+            self.project.locations.push(LocationItem {
+                name: "新子地點".to_string(),
+                region: pregion,
+                parent_id: Some(pid),
+                x: px + ((sibling_cnt % 3) as f32 - 0.5) * 40.0,
+                y: py + (sibling_cnt as f32) * 70.0,
+                ..Default::default()
+            });
+            changed = true;
+        }
         if let Some(i) = move_up {
             self.project.locations.swap(i, i - 1);
             changed = true;
@@ -3043,12 +3267,106 @@ impl NovelStudioApp {
             changed = true;
         }
         if let Some(id) = delete_id {
+            let deleted_parent = self
+                .project
+                .locations
+                .iter()
+                .find(|l| l.id == id)
+                .and_then(|l| l.parent_id.clone());
+            for l in &mut self.project.locations {
+                if l.parent_id.as_deref() == Some(id.as_str()) {
+                    l.parent_id = deleted_parent.clone();
+                }
+            }
             self.project.locations.retain(|l| l.id != id);
             changed = true;
         }
         if changed {
             self.mark_dirty();
         }
+    }
+
+    fn render_arc_fields_editor(outline: &mut crate::model::Outline, ui: &mut egui::Ui) -> bool {
+        outline.ensure_arc_fields();
+        let mut changed = false;
+        let mut del_arc: Option<String> = None;
+        let mut up_arc: Option<usize> = None;
+        let mut down_arc: Option<usize> = None;
+
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("整體主線起承轉合摘要").strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("＋ 新增起承轉合項目").clicked() {
+                        outline.arc_fields.push(CoreField {
+                            id: generate_id("arc"),
+                            label: "自訂段落".to_string(),
+                            value: String::new(),
+                            enabled: true,
+                            is_r18: false,
+                        });
+                        changed = true;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+
+            let total = outline.arc_fields.len();
+            for (idx, af) in outline.arc_fields.iter_mut().enumerate() {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        changed |= ui.checkbox(&mut af.enabled, "匯出").changed();
+                        changed |= ui
+                            .add(
+                                egui::TextEdit::singleline(&mut af.label)
+                                    .desired_width(140.0)
+                                    .hint_text("段落名稱（如：起、承、轉、合）"),
+                            )
+                            .changed();
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("刪除").clicked() {
+                                del_arc = Some(af.id.clone());
+                            }
+                            if ui
+                                .add_enabled(idx + 1 < total, egui::Button::new("↓"))
+                                .clicked()
+                            {
+                                down_arc = Some(idx);
+                            }
+                            if ui.add_enabled(idx > 0, egui::Button::new("↑")).clicked() {
+                                up_arc = Some(idx);
+                            }
+                        });
+                    });
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::multiline(&mut af.value)
+                                .desired_rows(2)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("書寫此階段的主線劇情摘要..."),
+                        )
+                        .changed();
+                });
+                ui.add_space(4.0);
+            }
+        });
+
+        if let Some(i) = up_arc {
+            outline.arc_fields.swap(i, i - 1);
+            changed = true;
+        }
+        if let Some(i) = down_arc {
+            outline.arc_fields.swap(i, i + 1);
+            changed = true;
+        }
+        if let Some(id) = del_arc {
+            outline.arc_fields.retain(|f| f.id != id);
+            changed = true;
+        }
+        if changed {
+            outline.premise_arc = outline.formatted_arc();
+        }
+        changed
     }
 
     // --- 模組 6：劇情大綱 ---
@@ -3123,29 +3441,39 @@ impl NovelStudioApp {
             });
 
             ui.add_space(8.0);
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(egui::RichText::new("一句話／四段式起承轉合摘要（Premise Arc）").strong());
-                changed |= ui
-                    .add(
-                        egui::TextEdit::multiline(&mut self.project.outline.premise_arc)
-                            .desired_rows(4)
-                            .desired_width(f32::INFINITY),
-                    )
-                    .changed();
-            });
+            changed |= Self::render_arc_fields_editor(&mut self.project.outline, ui);
         } else {
-            ui.label("整體主線起承轉合摘要");
-            changed |= ui
-                .add(
-                    egui::TextEdit::multiline(&mut self.project.outline.premise_arc)
-                        .desired_rows(4)
-                        .desired_width(f32::INFINITY),
-                )
-                .changed();
-            ui.add_space(8.0);
+            let all_chars = self.project.characters.clone();
+            let all_locs = self.project.locations.clone();
+            let mut char_groups: Vec<String> = Vec::new();
+            for c in &all_chars {
+                for g in &c.groups {
+                    let g = g.trim();
+                    if !g.is_empty() && !char_groups.iter().any(|x| x == g) {
+                        char_groups.push(g.to_string());
+                    }
+                }
+                if c.groups.is_empty() && !c.group.trim().is_empty() {
+                    let g = c.group.trim();
+                    if !char_groups.iter().any(|x| x == g) {
+                        char_groups.push(g.to_string());
+                    }
+                }
+            }
+            let has_ungrouped_char = all_chars.iter().any(|c| c.is_ungrouped());
+
+            let mut loc_regions: Vec<String> = Vec::new();
+            for l in &all_locs {
+                let r = l.region.trim();
+                if !r.is_empty() && !loc_regions.iter().any(|x| x == r) {
+                    loc_regions.push(r.to_string());
+                }
+            }
+            let has_ungrouped_loc = all_locs.iter().any(|l| l.region.trim().is_empty());
 
             let mut delete_id: Option<String> = None;
             for ch in &mut self.project.outline.chapters {
+                ch.ensure_selections(&all_chars);
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         changed |= ui
@@ -3170,10 +3498,217 @@ impl NovelStudioApp {
                         });
                     });
 
-                    ui.label(egui::RichText::new("出場角色").small().weak());
-                    changed |= ui
-                        .add(egui::TextEdit::singleline(&mut ch.characters_involved).desired_width(f32::INFINITY))
-                        .changed();
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("出場角色（從角色庫勾選）").small().weak());
+                        if !all_chars.is_empty() {
+                            if ui.small_button("全選").clicked() {
+                                ch.character_ids = all_chars.iter().map(|c| c.id.clone()).collect();
+                                ch.sync_characters_text(&all_chars);
+                                changed = true;
+                            }
+                            if ui.small_button("全不選").clicked() {
+                                ch.character_ids.clear();
+                                ch.sync_characters_text(&all_chars);
+                                changed = true;
+                            }
+                        }
+                    });
+                    if all_chars.is_empty() {
+                        ui.weak("角色庫目前為空，請先到角色庫新增角色");
+                    } else {
+                        if !char_groups.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.weak("按群組勾選：");
+                                for g in &char_groups {
+                                    let member_ids: Vec<String> = all_chars
+                                        .iter()
+                                        .filter(|c| c.has_group(g))
+                                        .map(|c| c.id.clone())
+                                        .collect();
+                                    let mut all_picked = !member_ids.is_empty()
+                                        && member_ids
+                                            .iter()
+                                            .all(|id| ch.character_ids.contains(id));
+                                    if ui
+                                        .checkbox(
+                                            &mut all_picked,
+                                            format!("{g} ({})", member_ids.len()),
+                                        )
+                                        .changed()
+                                    {
+                                        if all_picked {
+                                            for id in member_ids {
+                                                if !ch.character_ids.contains(&id) {
+                                                    ch.character_ids.push(id);
+                                                }
+                                            }
+                                        } else {
+                                            ch.character_ids.retain(|id| !member_ids.contains(id));
+                                        }
+                                        ch.sync_characters_text(&all_chars);
+                                        changed = true;
+                                    }
+                                }
+                                if has_ungrouped_char {
+                                    let member_ids: Vec<String> = all_chars
+                                        .iter()
+                                        .filter(|c| c.is_ungrouped())
+                                        .map(|c| c.id.clone())
+                                        .collect();
+                                    let mut all_picked = !member_ids.is_empty()
+                                        && member_ids
+                                            .iter()
+                                            .all(|id| ch.character_ids.contains(id));
+                                    if ui
+                                        .checkbox(
+                                            &mut all_picked,
+                                            format!("未分組 ({})", member_ids.len()),
+                                        )
+                                        .changed()
+                                    {
+                                        if all_picked {
+                                            for id in member_ids {
+                                                if !ch.character_ids.contains(&id) {
+                                                    ch.character_ids.push(id);
+                                                }
+                                            }
+                                        } else {
+                                            ch.character_ids.retain(|id| !member_ids.contains(id));
+                                        }
+                                        ch.sync_characters_text(&all_chars);
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            for c in &all_chars {
+                                let mut picked = ch.character_ids.contains(&c.id);
+                                let lbl = if c.name.trim().is_empty() {
+                                    "未命名角色"
+                                } else {
+                                    c.name.trim()
+                                };
+                                if ui.checkbox(&mut picked, lbl).changed() {
+                                    if picked {
+                                        if !ch.character_ids.contains(&c.id) {
+                                            ch.character_ids.push(c.id.clone());
+                                        }
+                                    } else {
+                                        ch.character_ids.retain(|id| id != &c.id);
+                                    }
+                                    ch.sync_characters_text(&all_chars);
+                                    changed = true;
+                                }
+                            }
+                        });
+                    }
+
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("出場位置／地點（從地點庫勾選）").small().weak());
+                        if !all_locs.is_empty() {
+                            if ui.small_button("全選").clicked() {
+                                ch.location_ids = all_locs.iter().map(|l| l.id.clone()).collect();
+                                ch.sync_locations_text(&all_locs);
+                                changed = true;
+                            }
+                            if ui.small_button("全不選").clicked() {
+                                ch.location_ids.clear();
+                                ch.sync_locations_text(&all_locs);
+                                changed = true;
+                            }
+                        }
+                    });
+                    if all_locs.is_empty() {
+                        ui.weak("地點庫目前為空，請先到地點庫新增地點");
+                    } else {
+                        if !loc_regions.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.weak("按分區勾選：");
+                                for r in &loc_regions {
+                                    let member_ids: Vec<String> = all_locs
+                                        .iter()
+                                        .filter(|l| l.region.trim() == r)
+                                        .map(|l| l.id.clone())
+                                        .collect();
+                                    let mut all_picked = !member_ids.is_empty()
+                                        && member_ids
+                                            .iter()
+                                            .all(|id| ch.location_ids.contains(id));
+                                    if ui
+                                        .checkbox(
+                                            &mut all_picked,
+                                            format!("{r} ({})", member_ids.len()),
+                                        )
+                                        .changed()
+                                    {
+                                        if all_picked {
+                                            for id in member_ids {
+                                                if !ch.location_ids.contains(&id) {
+                                                    ch.location_ids.push(id);
+                                                }
+                                            }
+                                        } else {
+                                            ch.location_ids.retain(|id| !member_ids.contains(id));
+                                        }
+                                        ch.sync_locations_text(&all_locs);
+                                        changed = true;
+                                    }
+                                }
+                                if has_ungrouped_loc {
+                                    let member_ids: Vec<String> = all_locs
+                                        .iter()
+                                        .filter(|l| l.region.trim().is_empty())
+                                        .map(|l| l.id.clone())
+                                        .collect();
+                                    let mut all_picked = !member_ids.is_empty()
+                                        && member_ids
+                                            .iter()
+                                            .all(|id| ch.location_ids.contains(id));
+                                    if ui
+                                        .checkbox(
+                                            &mut all_picked,
+                                            format!("未分區 ({})", member_ids.len()),
+                                        )
+                                        .changed()
+                                    {
+                                        if all_picked {
+                                            for id in member_ids {
+                                                if !ch.location_ids.contains(&id) {
+                                                    ch.location_ids.push(id);
+                                                }
+                                            }
+                                        } else {
+                                            ch.location_ids.retain(|id| !member_ids.contains(id));
+                                        }
+                                        ch.sync_locations_text(&all_locs);
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            for l in &all_locs {
+                                let mut picked = ch.location_ids.contains(&l.id);
+                                let lbl = if l.name.trim().is_empty() {
+                                    "未命名地點"
+                                } else {
+                                    l.name.trim()
+                                };
+                                if ui.checkbox(&mut picked, lbl).changed() {
+                                    if picked {
+                                        if !ch.location_ids.contains(&l.id) {
+                                            ch.location_ids.push(l.id.clone());
+                                        }
+                                    } else {
+                                        ch.location_ids.retain(|id| id != &l.id);
+                                    }
+                                    ch.sync_locations_text(&all_locs);
+                                    changed = true;
+                                }
+                            }
+                        });
+                    }
 
                     ui.label(egui::RichText::new("本章摘要").small().weak());
                     changed |= ui
@@ -5452,6 +5987,12 @@ impl NovelStudioApp {
                     format!("（{}）", l.region.trim())
                 };
                 lines.push(format!("### {}{reg}", l.name.trim()));
+                if l.parent_id.is_some() {
+                    let path = location_hierarchy_path(&self.project.locations, &l.id);
+                    if !path.is_empty() {
+                        lines.push(format!("- 層級路徑：{path}"));
+                    }
+                }
                 if !l.atmosphere.trim().is_empty() {
                     lines.push(format!("- 氛圍與感官：{}", l.atmosphere.trim()));
                 }
@@ -5508,18 +6049,15 @@ impl NovelStudioApp {
             .iter()
             .filter(|ch| self.ai_selected_chapters.contains(&ch.id))
             .collect();
+        let arc_text = self.project.outline.formatted_arc();
         if (self.ai_inc_full_outline
-            && (!self.project.outline.full_book_outline.trim().is_empty()
-                || !self.project.outline.premise_arc.trim().is_empty()))
+            && (!self.project.outline.full_book_outline.trim().is_empty() || !arc_text.is_empty()))
             || !picked_chaps.is_empty()
         {
             lines.push("【劇情大綱參考】".to_string());
             if self.ai_inc_full_outline {
-                if !self.project.outline.premise_arc.trim().is_empty() {
-                    lines.push(format!(
-                        "- 起承轉合摘要：{}",
-                        self.project.outline.premise_arc.trim()
-                    ));
+                if !arc_text.is_empty() {
+                    lines.push(format!("### 起承轉合摘要\n{arc_text}"));
                 }
                 if !self.project.outline.full_book_outline.trim().is_empty() {
                     lines.push(format!(
@@ -5530,6 +6068,12 @@ impl NovelStudioApp {
             }
             for ch in picked_chaps {
                 lines.push(format!("### {}：{}", ch.chapter_number, ch.title));
+                if !ch.characters_involved.trim().is_empty() {
+                    lines.push(format!("- 出場角色：{}", ch.characters_involved.trim()));
+                }
+                if !ch.locations_involved.trim().is_empty() {
+                    lines.push(format!("- 出場地點：{}", ch.locations_involved.trim()));
+                }
                 if !ch.summary.trim().is_empty() {
                     lines.push(format!("- 摘要：{}", ch.summary.trim()));
                 }
@@ -6481,7 +7025,7 @@ impl NovelStudioApp {
                                 ui.label(format!("整本書總大綱：\n{}", s.outline.full_book_outline));
                                 ui.separator();
                             }
-                            ui.label(format!("整體起承轉合：\n{}", s.outline.premise_arc));
+                            ui.label(format!("整體起承轉合：\n{}", s.outline.formatted_arc()));
                             ui.separator();
                             for ch in &s.outline.chapters {
                                 ui.label(
@@ -6709,7 +7253,6 @@ impl NovelStudioApp {
                         ui.checkbox(&mut self.export_opts.sec_meta, "🎯 核心定調");
                         ui.checkbox(&mut self.export_opts.sec_negative, "⛔ 否定詞");
                         ui.checkbox(&mut self.export_opts.sec_characters, "👥 角色庫");
-                        ui.checkbox(&mut self.export_opts.include_r18, "🔞 帶入角色 R18 設定");
                         ui.checkbox(&mut self.export_opts.sec_worldbuilding, "🌍 世界觀");
                         ui.checkbox(&mut self.export_opts.sec_locations, "◉ 地點庫");
                         ui.checkbox(&mut self.export_opts.sec_outline, "◇ 劇情大綱");
@@ -6717,6 +7260,17 @@ impl NovelStudioApp {
                         ui.checkbox(&mut self.export_opts.sec_relations, "◎ 角色關係圖");
                         ui.checkbox(&mut self.export_opts.sec_draft, "✎ 小說正文");
                         ui.checkbox(&mut self.export_opts.sec_inspiration, "★ 靈感池");
+
+                        ui.add_space(10.0);
+                        ui.label(
+                            egui::RichText::new("R18 內容選項")
+                                .strong()
+                                .color(egui::Color32::from_rgb(229, 107, 115)),
+                        );
+                        ui.checkbox(
+                            &mut self.export_opts.include_r18,
+                            "🔞 是否包含 R18 設定（角色與靈感池）",
+                        );
 
                         ui.add_space(12.0);
                         if ui.button("⎘ 一鍵複製全部（貼給 AI）").clicked() {

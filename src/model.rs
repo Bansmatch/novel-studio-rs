@@ -409,6 +409,9 @@ pub struct ChapterOutline {
     pub summary: String,
     pub beats: String,
     pub characters_involved: String,
+    pub character_ids: Vec<String>,
+    pub locations_involved: String,
+    pub location_ids: Vec<String>,
     pub pacing_notes: String,
     pub status: String,
 }
@@ -422,9 +425,50 @@ impl Default for ChapterOutline {
             summary: String::new(),
             beats: String::new(),
             characters_involved: String::new(),
+            character_ids: Vec::new(),
+            locations_involved: String::new(),
+            location_ids: Vec::new(),
             pacing_notes: String::new(),
             status: "構思中".to_string(),
         }
+    }
+}
+
+impl ChapterOutline {
+    /// 相容舊版 JSON：若 character_ids 為空但 characters_involved 有文字，嘗試依名稱匹配角色 ID
+    pub fn ensure_selections(&mut self, chars: &[Character]) {
+        if self.character_ids.is_empty() && !self.characters_involved.trim().is_empty() {
+            for part in self.characters_involved.split(['、', ',', '，']) {
+                let name = part.trim();
+                if let Some(c) = chars.iter().find(|c| c.name.trim() == name) {
+                    if !self.character_ids.contains(&c.id) {
+                        self.character_ids.push(c.id.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn sync_characters_text(&mut self, chars: &[Character]) {
+        self.characters_involved = self
+            .character_ids
+            .iter()
+            .filter_map(|id| chars.iter().find(|c| &c.id == id))
+            .map(|c| c.name.trim())
+            .filter(|n| !n.is_empty())
+            .collect::<Vec<_>>()
+            .join("、");
+    }
+
+    pub fn sync_locations_text(&mut self, locs: &[LocationItem]) {
+        self.locations_involved = self
+            .location_ids
+            .iter()
+            .filter_map(|id| locs.iter().find(|l| &l.id == id))
+            .map(|l| l.name.trim())
+            .filter(|n| !n.is_empty())
+            .collect::<Vec<_>>()
+            .join("、");
     }
 }
 
@@ -432,8 +476,95 @@ impl Default for ChapterOutline {
 #[serde(default)]
 pub struct Outline {
     pub premise_arc: String,
+    pub arc_fields: Vec<CoreField>,
+    pub arc_fields_initialized: bool,
     pub full_book_outline: String,
     pub chapters: Vec<ChapterOutline>,
+}
+
+impl Outline {
+    /// 相容舊版 JSON：初次載入時將 premise_arc 拆分為「起／承／轉／合」獨立欄位
+    pub fn ensure_arc_fields(&mut self) {
+        if self.arc_fields_initialized {
+            return;
+        }
+        self.arc_fields_initialized = true;
+        if !self.arc_fields.is_empty() {
+            return;
+        }
+
+        let mut defaults = [
+            ("arc_1", "起", String::new()),
+            ("arc_2", "承", String::new()),
+            ("arc_3", "轉", String::new()),
+            ("arc_4", "合", String::new()),
+        ];
+        let mut extras: Vec<String> = Vec::new();
+        for raw in self.premise_arc.lines() {
+            let line = raw.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let mut matched = false;
+            for (_, key, val) in &mut defaults {
+                let prefix_zh = format!("{key}：");
+                let prefix_en = format!("{key}:");
+                if let Some(rest) = line
+                    .strip_prefix(&prefix_zh)
+                    .or_else(|| line.strip_prefix(&prefix_en))
+                {
+                    if !val.is_empty() {
+                        val.push('\n');
+                    }
+                    val.push_str(rest.trim());
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                extras.push(line.to_string());
+            }
+        }
+        if !extras.is_empty() {
+            let extra_str = extras.join("\n");
+            if defaults[0].2.is_empty() {
+                defaults[0].2 = extra_str;
+            } else {
+                defaults[0].2.push('\n');
+                defaults[0].2.push_str(&extra_str);
+            }
+        }
+
+        for (id, label, val) in defaults {
+            self.arc_fields.push(CoreField {
+                id: id.to_string(),
+                label: label.to_string(),
+                value: val,
+                enabled: true,
+                is_r18: false,
+            });
+        }
+    }
+
+    pub fn formatted_arc(&self) -> String {
+        if self.arc_fields_initialized || !self.arc_fields.is_empty() {
+            self.arc_fields
+                .iter()
+                .filter(|f| f.enabled && !f.value.trim().is_empty())
+                .map(|f| {
+                    let lbl = if f.label.trim().is_empty() {
+                        "段落"
+                    } else {
+                        f.label.trim()
+                    };
+                    format!("{}：{}", lbl, f.value.trim())
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            self.premise_arc.trim().to_string()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -444,6 +575,7 @@ pub struct InspirationItem {
     pub title: String,
     pub content: String,
     pub created_at: String,
+    pub is_r18: bool,
 }
 
 impl Default for InspirationItem {
@@ -454,6 +586,7 @@ impl Default for InspirationItem {
             title: String::new(),
             content: String::new(),
             created_at: now_iso(),
+            is_r18: false,
         }
     }
 }
@@ -520,6 +653,7 @@ pub struct LocationItem {
     pub id: String,
     pub name: String,
     pub region: String,
+    pub parent_id: Option<String>,
     pub atmosphere: String,
     pub description: String,
     pub x: f32,
@@ -534,6 +668,7 @@ impl Default for LocationItem {
             id: generate_id("loc"),
             name: "新地點".to_string(),
             region: String::new(),
+            parent_id: None,
             atmosphere: String::new(),
             description: String::new(),
             x: 0.0,
@@ -541,6 +676,93 @@ impl Default for LocationItem {
             size_scale: 1.0,
         }
     }
+}
+
+pub fn location_is_descendant(locs: &[LocationItem], candidate_id: &str, ancestor_id: &str) -> bool {
+    let mut cur = Some(candidate_id.to_string());
+    let mut visited = std::collections::HashSet::new();
+    while let Some(id) = cur {
+        if id == ancestor_id {
+            return true;
+        }
+        if !visited.insert(id.clone()) {
+            break;
+        }
+        cur = locs
+            .iter()
+            .find(|l| l.id == id)
+            .and_then(|l| l.parent_id.clone());
+    }
+    false
+}
+
+pub fn location_hierarchy_path(locs: &[LocationItem], id: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = Some(id.to_string());
+    let mut visited = std::collections::HashSet::new();
+    while let Some(cid) = cur {
+        if !visited.insert(cid.clone()) {
+            break;
+        }
+        if let Some(loc) = locs.iter().find(|l| l.id == cid) {
+            let name = if loc.name.trim().is_empty() {
+                "未命名地點".to_string()
+            } else {
+                loc.name.trim().to_string()
+            };
+            parts.push(name);
+            cur = loc.parent_id.clone();
+        } else {
+            break;
+        }
+    }
+    parts.reverse();
+    parts.join(" > ")
+}
+
+/// 依樹狀層級順序回傳 (locations 索引, 縮排深度)
+pub fn ordered_location_indices(locs: &[LocationItem]) -> Vec<(usize, usize)> {
+    let mut result = Vec::with_capacity(locs.len());
+    let mut visited = vec![false; locs.len()];
+    let valid_ids: std::collections::HashSet<&str> =
+        locs.iter().map(|l| l.id.as_str()).collect();
+
+    fn visit(
+        idx: usize,
+        depth: usize,
+        locs: &[LocationItem],
+        visited: &mut [bool],
+        result: &mut Vec<(usize, usize)>,
+    ) {
+        if visited[idx] {
+            return;
+        }
+        visited[idx] = true;
+        result.push((idx, depth));
+        let pid = locs[idx].id.as_str();
+        for cidx in 0..locs.len() {
+            if !visited[cidx] && locs[cidx].parent_id.as_deref() == Some(pid) {
+                visit(cidx, depth + 1, locs, visited, result);
+            }
+        }
+    }
+
+    for i in 0..locs.len() {
+        let is_root = locs[i]
+            .parent_id
+            .as_deref()
+            .map(|p| !valid_ids.contains(p) || p == locs[i].id)
+            .unwrap_or(true);
+        if is_root {
+            visit(i, 0, locs, &mut visited, &mut result);
+        }
+    }
+    for i in 0..locs.len() {
+        if !visited[i] {
+            visit(i, 0, locs, &mut visited, &mut result);
+        }
+    }
+    result
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -943,6 +1165,7 @@ impl NovelProject {
                     id: "loc_1".to_string(),
                     name: "舊南站二號月台".to_string(),
                     region: "霧港市舊支線".to_string(),
+                    parent_id: None,
                     atmosphere: "潮濕鐵鏽味、日光燈管閃爍、積水倒映冷白光".to_string(),
                     description: "每逢暴雨深夜 23:47 會出現幽靈列車的廢棄月台。".to_string(),
                     x: 170.0,
@@ -953,6 +1176,7 @@ impl NovelProject {
                     id: "loc_2".to_string(),
                     name: "地下剪票口值班室".to_string(),
                     region: "霧港市舊支線".to_string(),
+                    parent_id: Some("loc_1".to_string()),
                     atmosphere: "狹窄安靜、收音機雨聲雜訊、老舊木桌".to_string(),
                     description: "林澄夜班值勤與保管舊車票存根的場所。".to_string(),
                     x: 170.0,
@@ -963,6 +1187,7 @@ impl NovelProject {
                     id: "loc_3".to_string(),
                     name: "霧港鐵道檔案局".to_string(),
                     region: "霧港市中心".to_string(),
+                    parent_id: None,
                     atmosphere: "冷白日光燈、整齊鐵櫃、紙張霉味與壓迫感".to_string(),
                     description: "陸川所屬機構，封存三年前事故的正式與異常紀錄。".to_string(),
                     x: 470.0,
@@ -990,6 +1215,8 @@ impl NovelProject {
             ],
             outline: Outline {
                 premise_arc: "起：暴雨夜值班，幽靈列車進站與神秘紅豆麵包。\n承：林澄追查車票編號，與沈微重逢並察覺陸川的阻撓。\n轉：揭開三年前事故真相——原來遺忘是林澄當年自己的選擇。\n合：第七個雨夜，在保留痛苦記憶與重新開始之間做出最終抉擇。".to_string(),
+                arc_fields: Vec::new(),
+                arc_fields_initialized: false,
                 full_book_outline: "【第一幕：雨夜的異常】\n林澄在廢棄的舊南站過著如機器般規律的守夜生活，靠著停在 23:47 的懷錶維持對時間的掌控。直到梅雨季的第一個暴雨夜，不存在於時刻表的列車進站，沈微帶著溫熱的紅豆麵包走進他封閉的世界。\n\n【第二幕：被抹去的檔案】\n林澄循著舊車票編號追查，與霧港鐵道檔案局的陸川交鋒。隨著一頁頁被抽換的事故紀錄浮出水面，林澄發現每次搭乘回程車，自己對現實的感知都會少一塊。\n\n【第三幕：遺忘的真相與抉擇】\n第七個雨夜來臨前，真相揭曉：三年前的事故中，林澄為了活下去而親手選擇了遺忘。面對沉入海底隧道的最後期限，他必須決定是帶著痛苦的愛繼續前行，還是再次放手。".to_string(),
                 chapters: vec![
                     ChapterOutline {
@@ -999,6 +1226,9 @@ impl NovelProject {
                         summary: "暴雨夜裡，林澄在廢棄舊南站值夜班，聽見不存在的列車進站聲，並在長椅上遇見遞來半塊麵包的沈微。".to_string(),
                         beats: "1. 描寫梅雨季潮濕鐵鏽味、日光燈管閃爍與積水倒影（加強環境鋪陳）。\n2. 懷錶指針停滯，廣播響起雜訊。\n3. 沈微出現，沒有多做解釋，只分給他一半還溫熱的紅豆麵包。\n4. 留下一張寫著三年前日期的舊車票作為鉤子。".to_string(),
                         characters_involved: "林澄、沈微".to_string(),
+                        character_ids: vec!["char_1".to_string(), "char_2".to_string()],
+                        locations_involved: "舊南站月台".to_string(),
+                        location_ids: vec!["loc_1".to_string()],
                         pacing_notes: "前 40% 放慢節奏建立潮濕冷峻氛圍，對話保持克制留白。".to_string(),
                         status: "構思中".to_string(),
                     },
@@ -1009,6 +1239,9 @@ impl NovelProject {
                         summary: "林澄前往鐵道檔案局查核車票編號，與陸川正面交鋒，發現三年前的事故名單被刻意抽換。".to_string(),
                         beats: "1. 檔案局冷白燈光與舊南站形成視覺對比。\n2. 陸川以禮貌卻強硬的態度收回車票複本。\n3. 林澄憑藉剪票缺口記住關鍵編號。".to_string(),
                         characters_involved: "林澄、陸川".to_string(),
+                        character_ids: vec!["char_1".to_string(), "char_3".to_string()],
+                        locations_involved: "霧港鐵道檔案局".to_string(),
+                        location_ids: vec!["loc_2".to_string()],
                         pacing_notes: "對話張力拉緊，透過小動作呈現雙方試探。".to_string(),
                         status: "構思中".to_string(),
                     },
@@ -1126,6 +1359,7 @@ impl NovelProject {
                     title: "雨夜車站分麵包".to_string(),
                     content: "月台屋簷滴水成線，兩人坐在冰冷的金屬長椅上，把一個超商紅豆麵包掰成兩半，熱氣在潮濕的夜空氣裡瞬間散開，誰都沒有先開口問「你還記得嗎」。".to_string(),
                     created_at: "2026-12-13T18:30:00+08:00".to_string(),
+                    is_r18: false,
                 },
                 InspirationItem {
                     id: "insp_2".to_string(),
@@ -1133,6 +1367,7 @@ impl NovelProject {
                     title: "關於遺忘的台詞".to_string(),
                     content: "「你以為忘記是逃跑嗎？不，忘記是把刀藏進別人找不到的地方，但你自己每天還是會割到手。」".to_string(),
                     created_at: "2026-12-13T19:45:00+08:00".to_string(),
+                    is_r18: false,
                 },
                 InspirationItem {
                     id: "insp_3".to_string(),
@@ -1140,6 +1375,7 @@ impl NovelProject {
                     title: "右手指節的燙傷".to_string(),
                     content: "林澄一直以為傷疤是修鍋爐留下的，其實是三年前在雨夜裡徒手抓住發燙的車門把手留下的。".to_string(),
                     created_at: "2026-12-13T20:20:00+08:00".to_string(),
+                    is_r18: false,
                 },
             ],
             version_history: Vec::new(),

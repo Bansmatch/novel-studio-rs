@@ -1,4 +1,4 @@
-use crate::model::{format_datetime, ProjectSnapshotData};
+use crate::model::{format_datetime, location_hierarchy_path, ProjectSnapshotData};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportMode {
@@ -278,6 +278,12 @@ pub fn build_export_markdown(data: &ProjectSnapshotData, opts: &ExportOptions) -
                 format!("（{}）", loc.region.trim())
             };
             lines.push(format!("### {}{region}", loc.name.trim()));
+            if loc.parent_id.is_some() {
+                let path = location_hierarchy_path(&data.locations, &loc.id);
+                if !path.is_empty() {
+                    lines.push(format!("- **層級路徑**：{path}"));
+                }
+            }
             if !loc.atmosphere.trim().is_empty() {
                 lines.push(format!("- **氛圍與感官特徵**：{}", loc.atmosphere.trim()));
             }
@@ -319,9 +325,10 @@ pub fn build_export_markdown(data: &ProjectSnapshotData, opts: &ExportOptions) -
         let ol = &data.outline;
         lines.push("## 五、🗺️ 劇情大綱（Plot Outline）".to_string());
         lines.push(String::new());
-        if !ol.premise_arc.trim().is_empty() {
+        let arc_text = ol.formatted_arc();
+        if !arc_text.is_empty() {
             lines.push("### 整體起承轉合".to_string());
-            lines.push(ol.premise_arc.trim().to_string());
+            lines.push(arc_text);
             lines.push(String::new());
         }
         if !ol.full_book_outline.trim().is_empty() {
@@ -343,6 +350,9 @@ pub fn build_export_markdown(data: &ProjectSnapshotData, opts: &ExportOptions) -
             lines.push(format!("### {label}：{title}"));
             if !ch.characters_involved.trim().is_empty() {
                 lines.push(format!("- **出場角色**：{}", ch.characters_involved.trim()));
+            }
+            if !ch.locations_involved.trim().is_empty() {
+                lines.push(format!("- **出場地點**：{}", ch.locations_involved.trim()));
             }
             if !ch.summary.trim().is_empty() {
                 lines.push(format!("- **本章摘要**：{}", ch.summary.trim()));
@@ -473,8 +483,12 @@ pub fn build_export_markdown(data: &ProjectSnapshotData, opts: &ExportOptions) -
             lines.push("_（目前靈感池為空）_".to_string());
         } else {
             for item in &data.inspiration_pool {
+                if item.is_r18 && !opts.include_r18 {
+                    continue;
+                }
+                let r18_tag = if item.is_r18 { "[🔞 R18] " } else { "" };
                 lines.push(format!(
-                    "- **[{}] {}**：{}",
+                    "- {r18_tag}**[{}] {}**：{}",
                     item.tag,
                     item.title.trim(),
                     item.content.trim()
