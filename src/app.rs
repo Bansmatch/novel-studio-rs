@@ -58,6 +58,7 @@ pub struct NovelStudioApp {
     loc_new_direction: String,
     loc_new_bidir: bool,
     timeline_filter: String,
+    timeline_show_r18: bool,
     graph_show_groups: bool,
     graph_zoom: f32,
     graph_pan: egui::Vec2,
@@ -197,6 +198,7 @@ impl NovelStudioApp {
             loc_new_direction: "自由".to_string(),
             loc_new_bidir: true,
             timeline_filter: "全部".to_string(),
+            timeline_show_r18: true,
             graph_show_groups: true,
             graph_zoom: 1.0,
             graph_pan: egui::Vec2::ZERO,
@@ -3770,6 +3772,7 @@ impl NovelStudioApp {
                     self.timeline_filter = imp.to_string();
                 }
             }
+            ui.checkbox(&mut self.timeline_show_r18, "🔞 顯示 R18");
         });
         ui.separator();
 
@@ -3803,6 +3806,9 @@ impl NovelStudioApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     for idx in 0..total {
+                        if !self.timeline_show_r18 && self.project.timeline[idx].is_r18 {
+                            continue;
+                        }
                         let matches = self.timeline_filter == "全部"
                             || self.project.timeline[idx].importance == self.timeline_filter;
                         if !matches {
@@ -3865,6 +3871,8 @@ impl NovelStudioApp {
                                                     .changed();
                                             }
                                         });
+
+                                    changed |= ui.checkbox(&mut ev.is_r18, "🔞 R18").changed();
 
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
@@ -4015,10 +4023,11 @@ impl NovelStudioApp {
                                         changed |= ui
                                             .add(
                                                 egui::TextEdit::singleline(&mut ef.label)
-                                                    .desired_width(175.0)
+                                                    .desired_width(140.0)
                                                     .hint_text("欄位標題（例：伏筆、細節）"),
                                             )
                                             .changed();
+                                        changed |= ui.checkbox(&mut ef.is_r18, "🔞 R18").changed();
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
@@ -4093,10 +4102,14 @@ impl NovelStudioApp {
                             let sub_total = ev.extra_events.len();
 
                             for (s_idx, sub) in ev.extra_events.iter_mut().enumerate() {
+                                if !self.timeline_show_r18 && sub.is_r18 {
+                                    continue;
+                                }
                                 ui.add_space(6.0);
                                 egui::Frame::group(ui.style()).show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.weak(format!("同步事件 #{}", s_idx + 1));
+                                        changed |= ui.checkbox(&mut sub.is_r18, "🔞 R18").changed();
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
@@ -6090,12 +6103,28 @@ impl NovelStudioApp {
         if self.ai_inc_timeline && !self.project.timeline.is_empty() {
             lines.push("【時間軸參考】".to_string());
             for ev in &self.project.timeline {
+                if ev.is_r18 && !self.ai_inc_r18 {
+                    continue;
+                }
                 lines.push(format!(
                     "- [{}] {}：{}",
                     ev.time_label.trim(),
                     ev.title.trim(),
                     ev.description.trim()
                 ));
+                for f in &ev.extra_fields {
+                    if f.enabled && !f.value.trim().is_empty() && (!f.is_r18 || self.ai_inc_r18) {
+                        lines.push(format!("  - {}：{}", f.label.trim(), f.value.trim()));
+                    }
+                }
+                for sub in &ev.extra_events {
+                    if sub.is_r18 && !self.ai_inc_r18 {
+                        continue;
+                    }
+                    if !sub.title.trim().is_empty() || !sub.description.trim().is_empty() {
+                        lines.push(format!("  - [同步事件] {}：{}", sub.title.trim(), sub.description.trim()));
+                    }
+                }
             }
             lines.push(String::new());
         }
@@ -7269,7 +7298,7 @@ impl NovelStudioApp {
                         );
                         ui.checkbox(
                             &mut self.export_opts.include_r18,
-                            "🔞 是否包含 R18 設定（角色與靈感池）",
+                            "🔞 是否包含 R18 設定（角色、時間軸與靈感池）",
                         );
 
                         ui.add_space(12.0);

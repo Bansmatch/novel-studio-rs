@@ -377,8 +377,12 @@ pub fn build_export_markdown(data: &ProjectSnapshotData, opts: &ExportOptions) -
         lines.push("## 六、⏳ 故事時間軸（Timeline）".to_string());
         lines.push(String::new());
         for ev in &data.timeline {
+            if ev.is_r18 && !opts.include_r18 {
+                continue;
+            }
+            let r18_tag = if ev.is_r18 { "[🔞 R18] " } else { "" };
             lines.push(format!(
-                "- **[{}｜{}]** {}",
+                "- {r18_tag}**[{}｜{}]** {}",
                 ev.time_label.trim(),
                 ev.importance,
                 ev.title.trim()
@@ -393,7 +397,7 @@ pub fn build_export_markdown(data: &ProjectSnapshotData, opts: &ExportOptions) -
                 lines.push(format!("  - 說明：{}", ev.description.trim()));
             }
             for f in &ev.extra_fields {
-                if f.enabled && !f.value.trim().is_empty() {
+                if f.enabled && !f.value.trim().is_empty() && (!f.is_r18 || opts.include_r18) {
                     let lbl = if f.label.trim().is_empty() {
                         "補充"
                     } else {
@@ -403,8 +407,12 @@ pub fn build_export_markdown(data: &ProjectSnapshotData, opts: &ExportOptions) -
                 }
             }
             for sub in &ev.extra_events {
+                if sub.is_r18 && !opts.include_r18 {
+                    continue;
+                }
                 if !sub.title.trim().is_empty() || !sub.description.trim().is_empty() {
-                    lines.push(format!("  - **同步事件**：{}", sub.title.trim()));
+                    let sub_r18 = if sub.is_r18 { "[🔞 R18] " } else { "" };
+                    lines.push(format!("  - {sub_r18}**同步事件**：{}", sub.title.trim()));
                     if !sub.characters_involved.trim().is_empty() {
                         lines.push(format!("    - 關聯角色：{}", sub.characters_involved.trim()));
                     }

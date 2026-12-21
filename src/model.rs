@@ -797,6 +797,7 @@ pub struct TimelineSubEvent {
     pub characters_involved: String,
     pub locations_involved: String,
     pub description: String,
+    pub is_r18: bool,
 }
 
 impl Default for TimelineSubEvent {
@@ -807,6 +808,7 @@ impl Default for TimelineSubEvent {
             characters_involved: String::new(),
             locations_involved: String::new(),
             description: String::new(),
+            is_r18: false,
         }
     }
 }
@@ -823,6 +825,7 @@ pub struct TimelineEvent {
     pub importance: String,
     pub extra_fields: Vec<CoreField>,
     pub extra_events: Vec<TimelineSubEvent>,
+    pub is_r18: bool,
 }
 
 impl Default for TimelineEvent {
@@ -837,6 +840,7 @@ impl Default for TimelineEvent {
             importance: "主線關鍵".to_string(),
             extra_fields: Vec::new(),
             extra_events: Vec::new(),
+            is_r18: false,
         }
     }
 }
@@ -1258,6 +1262,7 @@ impl NovelProject {
                     importance: "背景歷史".to_string(),
                     extra_fields: Vec::new(),
                     extra_events: Vec::new(),
+                    is_r18: false,
                 },
                 TimelineEvent {
                     id: "tl_2".to_string(),
@@ -1269,6 +1274,7 @@ impl NovelProject {
                     importance: "主線關鍵".to_string(),
                     extra_fields: Vec::new(),
                     extra_events: Vec::new(),
+                    is_r18: false,
                 },
                 TimelineEvent {
                     id: "tl_3".to_string(),
@@ -1280,6 +1286,7 @@ impl NovelProject {
                     importance: "主線關鍵".to_string(),
                     extra_fields: Vec::new(),
                     extra_events: Vec::new(),
+                    is_r18: false,
                 },
             ],
             character_graph: CharacterGraph {
